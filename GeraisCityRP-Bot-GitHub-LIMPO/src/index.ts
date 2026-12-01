@@ -71,7 +71,7 @@ function isTicketType(value: string): value is TicketType {
 }
 
 // Canal exclusivo para auditoria dos tickets da categoria Parcerias.
-const PARTNERSHIP_LOG_CHANNEL_ID = "1568070781391470734";
+const PARTNERSHIP_LOG_CHANNEL_ID = process.env.TICKET_LOG_PARTNERSHIPS_CHANNEL_ID?.trim() || "1568070781391470734";
 
 const ticketTypes: Array<{
   id: TicketType;
@@ -558,10 +558,10 @@ async function privateGeneralLogChannel(guild: NonNullable<Interaction["guild"]>
 
 function ticketLogChannelId(type: TicketType): string {
   const channelIds: Record<TicketType, string> = {
-    bugs: "1549446571605758063",
-    suporte: "1549446560637657201",
-    denuncias: "1549446567650664459",
-    compras: "1549446564043301054",
+    bugs: process.env.TICKET_LOG_BUGS_CHANNEL_ID?.trim() || "1549446571605758063",
+    suporte: process.env.TICKET_LOG_SUPPORT_CHANNEL_ID?.trim() || "1549446560637657201",
+    denuncias: process.env.TICKET_LOG_REPORTS_CHANNEL_ID?.trim() || "1549446567650664459",
+    compras: process.env.TICKET_LOG_PURCHASES_CHANNEL_ID?.trim() || "1549446564043301054",
     parcerias: PARTNERSHIP_LOG_CHANNEL_ID,
   };
   return channelIds[type];
@@ -599,7 +599,18 @@ async function sendTicketLog(
 
 async function sendGeneralLog(guild: NonNullable<Interaction["guild"]>, options: MessageCreateOptions): Promise<boolean> {
   const log = await privateGeneralLogChannel(guild);
-  return log ? log.send(options).then(() => true).catch(() => false) : false;
+  if (!log) {
+    console.warn("[LOGS] Canal geral privado indisponível:", guild.id);
+    return false;
+  }
+  return log.send({ ...options, allowedMentions: { parse: [] } }).then(() => true).catch(() => {
+    console.warn("[LOGS] Falha de entrega no canal geral:", log.id);
+    return false;
+  });
+}
+async function logUserLabel(id: string): Promise<string> {
+  const user = client.users.cache.get(id) ?? await client.users.fetch(id).catch(() => null);
+  return `${user?.tag ?? "Nome indisponível"} (\`${id}\`)`;
 }
 
 
@@ -634,7 +645,7 @@ async function claimTicketUnlocked(channel: TextChannel, userId: string): Promis
   await updateTicketTopic(channel, meta);
   void recordTicketEvent({ guildId: channel.guild.id, channelId: channel.id, ownerId: meta.ownerId, actorId: userId, action: "claim" });
   await channel.send({ embeds: [new EmbedBuilder().setColor(0x57f287).setTitle("👮 Atendimento assumido").setDescription(`<@${userId}> assumiu este ticket.`).setTimestamp()] });
-  void sendGeneralLog(channel.guild, { embeds: [new EmbedBuilder().setColor(0x57f287).setAuthor({ name: "GERAIS CITY • TICKET" }).setTitle("Ticket assumido").setDescription(`<#${channel.id}> foi assumido por <@${userId}>.`).setFooter({ text: `Canal ${channel.id}` }).setTimestamp()], allowedMentions: { parse: [] } });
+  void sendGeneralLog(channel.guild, { embeds: [new EmbedBuilder().setColor(0x57f287).setAuthor({ name: "GERAIS CITY • TICKET" }).setTitle("Ticket assumido").setDescription(`${channel.name} (\`${channel.id}\`) foi assumido por ${await logUserLabel(userId)}.`).setFooter({ text: `Canal ${channel.id}` }).setTimestamp()], allowedMentions: { parse: [] } });
   return "Ticket assumido com sucesso.";
 }
 
@@ -663,6 +674,7 @@ async function addTicketMemberUnlocked(channel: TextChannel, actorId: string, us
   }
   void recordTicketEvent({ guildId: channel.guild.id, channelId: channel.id, ownerId: meta.ownerId, actorId, action: "member_add", payload: { userId } });
   await channel.send({ content: `➕ <@${userId}> foi adicionado ao atendimento por <@${actorId}>.`, allowedMentions: { users: [userId, actorId] } });
+  void sendGeneralLog(channel.guild, { embeds: [new EmbedBuilder().setColor(0x5865f2).setTitle("Convidado adicionado ao ticket").setDescription(`Canal: ${channel.name} (\`${channel.id}\`)\nConvidado: ${await logUserLabel(userId)}\nResponsável: ${await logUserLabel(actorId)}`).setTimestamp()] });
   return `<@${userId}> foi adicionado ao ticket.`;
 }
 
@@ -681,6 +693,7 @@ async function removeTicketMemberUnlocked(channel: TextChannel, actorId: string,
   await updateTicketTopic(channel, meta);
   void recordTicketEvent({ guildId: channel.guild.id, channelId: channel.id, ownerId: meta.ownerId, actorId, action: "member_remove", payload: { userId } });
   await channel.send({ content: `➖ <@${userId}> foi removido do atendimento por <@${actorId}>.`, allowedMentions: { users: [userId, actorId] } });
+  void sendGeneralLog(channel.guild, { embeds: [new EmbedBuilder().setColor(0x5865f2).setTitle("Convidado removido do ticket").setDescription(`Canal: ${channel.name} (\`${channel.id}\`)\nConvidado: ${await logUserLabel(userId)}\nResponsável: ${await logUserLabel(actorId)}`).setTimestamp()] });
   return `<@${userId}> foi removido do ticket.`;
 }
 
@@ -702,6 +715,7 @@ async function archiveAndCloseTicket(channel: TextChannel, actorId: string): Pro
     console.error("[TICKETS] Falha ao exportar histórico:", error);
     throw new Error("Não foi possível exportar todo o histórico. O ticket permanece aberto.");
   }
+  const [ownerLabel, actorLabel, attendantLabel] = await Promise.all([logUserLabel(meta.ownerId), logUserLabel(actorId), meta.claimedBy ? logUserLabel(meta.claimedBy) : Promise.resolve("Não assumido")]);
   const transcriptFile = new AttachmentBuilder(archive.transcript, { name: `transcript-${channel.id}.txt` });
   const logged = await sendTicketLog(channel.guild, ticketType, {
     embeds: [new EmbedBuilder()
@@ -709,9 +723,9 @@ async function archiveAndCloseTicket(channel: TextChannel, actorId: string): Pro
       .setTitle("📁 Histórico exportado para encerramento")
       .addFields(
         { name: "Canal", value: `${channel.name} • \`${channel.id}\``, inline: false },
-        { name: "Titular", value: `<@${meta.ownerId}>`, inline: true },
-        { name: "Fechado por", value: `<@${actorId}>`, inline: true },
-        { name: "Atendente", value: meta.claimedBy ? `<@${meta.claimedBy}>` : "Não assumido", inline: true },
+        { name: "Titular", value: ownerLabel, inline: true },
+        { name: "Fechado por", value: actorLabel, inline: true },
+        { name: "Atendente", value: attendantLabel, inline: true },
       )
       .setTimestamp()],
     files: [transcriptFile],
@@ -726,6 +740,7 @@ async function archiveAndCloseTicket(channel: TextChannel, actorId: string): Pro
   if ((latest.first()?.id ?? null) !== archive.latestId) throw new Error("Novas mensagens chegaram durante a exportação. O ticket permanece aberto; confirme novamente.");
   await channel.delete(`Ticket Final encerrado por ${actorId}`);
   void recordTicketEvent({ guildId: channel.guild.id, channelId: channel.id, ownerId: meta.ownerId, actorId, action: "closed" });
+  void sendGeneralLog(channel.guild, { embeds: [new EmbedBuilder().setColor(0x57f287).setTitle("Ticket encerrado e histórico salvo").setDescription(`Canal: ${channel.name} (\`${channel.id}\`)\nTitular: ${ownerLabel}\nResponsável: ${actorLabel}\nAtendente: ${attendantLabel}`).setTimestamp()] });
   const ticketOwner = await client.users.fetch(meta.ownerId).catch(() => null);
   if (ticketOwner) {
     await ticketOwner.send({
@@ -876,7 +891,7 @@ async function createTicket(
       .setAuthor({ name: "GERAIS CITY • TICKET" })
       .setTitle("Ticket aberto")
       .addFields(
-        { name: "Usuário", value: `<@${interaction.user.id}>`, inline: true },
+        { name: "Usuário", value: `${interaction.user.tag} (\`${interaction.user.id}\`)`, inline: true },
         { name: "Categoria", value: type, inline: true },
         { name: "Canal", value: `<#${channel.id}>`, inline: true },
       )
@@ -891,7 +906,7 @@ async function createTicket(
         .setAuthor({ name: "GERAIS CITY • PARCERIAS" })
         .setTitle("🤝 Nova solicitação de parceria")
         .addFields(
-          { name: "Solicitante", value: "<@" + interaction.user.id + ">", inline: true },
+          { name: "Solicitante", value: `${interaction.user.tag} (\`${interaction.user.id}\`)`, inline: true },
           { name: "Atendimento", value: "<#" + channel.id + ">", inline: true },
         )
         .setTimestamp()],
@@ -1818,25 +1833,25 @@ client.on(Events.ChannelUpdate, (before, after) => {
 });
 client.on(Events.ChannelCreate, (channel) => {
   if (channel.isDMBased()) return;
-  void shield.creationAction(channel.guild, AuditLogEvent.ChannelCreate, channel.id, "criação de canal", async () => channel.delete("Gerais Shield Final: criação em massa / anti-cópia"))
+  void shield.creationAction(channel.guild, AuditLogEvent.ChannelCreate, channel.id, "criação de canal", async () => channel.delete("Gerais Shield Final: criação em massa / anti-cópia"), channel.name)
     .catch((error) => console.error("Gerais Shield Final/criação de canal:", error));
 });
 client.on(Events.ChannelDelete, (channel) => {
   if (channel.isDMBased()) return;
   shield.forgetChannel(channel.id);
-  void shield.destructiveAction(channel.guild, AuditLogEvent.ChannelDelete, channel.id, "exclusão de canal")
+  void shield.destructiveAction(channel.guild, AuditLogEvent.ChannelDelete, channel.id, "exclusão de canal", channel.name)
     .catch((error) => console.error("Gerais Shield Final/exclusão de canal:", error));
 });
 client.on(Events.GuildRoleCreate, (role) => {
-  void shield.creationAction(role.guild, AuditLogEvent.RoleCreate, role.id, "criação de cargo", async () => role.delete("Gerais Shield Final: criação em massa / anti-cópia"))
+  void shield.creationAction(role.guild, AuditLogEvent.RoleCreate, role.id, "criação de cargo", async () => role.delete("Gerais Shield Final: criação em massa / anti-cópia"), role.name)
     .catch((error) => console.error("Gerais Shield Final/criação de cargo:", error));
 });
 client.on(Events.GuildRoleDelete, (role) => {
-  void shield.destructiveAction(role.guild, AuditLogEvent.RoleDelete, role.id, "exclusão de cargo")
+  void shield.destructiveAction(role.guild, AuditLogEvent.RoleDelete, role.id, "exclusão de cargo", role.name)
     .catch((error) => console.error("Gerais Shield Final/exclusão de cargo:", error));
 });
 client.on(Events.GuildBanAdd, (ban) => {
-  void shield.destructiveAction(ban.guild, AuditLogEvent.MemberBanAdd, ban.user.id, "banimento")
+  void shield.destructiveAction(ban.guild, AuditLogEvent.MemberBanAdd, ban.user.id, "banimento", ban.user.tag)
     .catch((error) => console.error("Gerais Shield Final/banimento:", error));
 });
 client.on(Events.GuildMemberUpdate, (before, after) => {
@@ -1857,21 +1872,21 @@ client.on(Events.WebhooksUpdate, (channel) => {
   }
 });
 client.on(Events.GuildEmojiCreate, (emoji) => {
-  void shield.creationAction(emoji.guild, AuditLogEvent.EmojiCreate, emoji.id, "criação de emoji", async () => emoji.delete("Gerais Shield Final: criação em massa / anti-cópia"))
+  void shield.creationAction(emoji.guild, AuditLogEvent.EmojiCreate, emoji.id, "criação de emoji", async () => emoji.delete("Gerais Shield Final: criação em massa / anti-cópia"), emoji.name)
     .catch((error) => console.error("Gerais Shield Final/criação de emoji:", error));
 });
 client.on(Events.GuildEmojiDelete, (emoji) => {
-  void shield.destructiveAction(emoji.guild, AuditLogEvent.EmojiDelete, emoji.id, "exclusão de emoji")
+  void shield.destructiveAction(emoji.guild, AuditLogEvent.EmojiDelete, emoji.id, "exclusão de emoji", emoji.name)
     .catch((error) => console.error("Gerais Shield Final/exclusão de emoji:", error));
 });
 client.on(Events.GuildStickerCreate, (sticker) => {
   if (!sticker.guild) return;
-  void shield.creationAction(sticker.guild, AuditLogEvent.StickerCreate, sticker.id, "criação de sticker", async () => sticker.delete("Gerais Shield Final: criação em massa / anti-cópia"))
+  void shield.creationAction(sticker.guild, AuditLogEvent.StickerCreate, sticker.id, "criação de sticker", async () => sticker.delete("Gerais Shield Final: criação em massa / anti-cópia"), sticker.name)
     .catch((error) => console.error("Gerais Shield Final/criação de sticker:", error));
 });
 client.on(Events.GuildStickerDelete, (sticker) => {
   if (!sticker.guild) return;
-  void shield.destructiveAction(sticker.guild, AuditLogEvent.StickerDelete, sticker.id, "exclusão de sticker")
+  void shield.destructiveAction(sticker.guild, AuditLogEvent.StickerDelete, sticker.id, "exclusão de sticker", sticker.name)
     .catch((error) => console.error("Gerais Shield Final/exclusão de sticker:", error));
 });
 client.on(Events.GuildIntegrationsUpdate, (guild) => {
