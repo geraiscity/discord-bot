@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { shouldTimeoutJoinRisk, shouldExtendTimeout, auditPermissionChangeMatches, auditWebhookChannelMatches, AuditEntryDeduper, auditRoleDeltaMatches, detectSensitiveContent, SlidingCounter, isProtectedChannel, isPrivilegedPermissionChange, shouldQuarantineRoles, scoreJoinRisk } from '../src/security-core.ts';
+import { SingleFlight, shouldTimeoutJoinRisk, shouldExtendTimeout, auditPermissionChangeMatches, auditWebhookChannelMatches, AuditEntryDeduper, auditRoleDeltaMatches, detectSensitiveContent, SlidingCounter, isProtectedChannel, isPrivilegedPermissionChange, shouldQuarantineRoles, scoreJoinRisk } from '../src/security-core.ts';
 
 const base = { blockInvites: true, allowedInviteCodes: ['GeraisOficial'], protectedTerms: ['interior secreto'] };
 test('Bloqueia convites de terceiros, respeita lista permitida', () => {
@@ -81,4 +81,26 @@ test('Webhook exige canal explícito na entrada de auditoria', () => {
   assert.equal(auditWebhookChannelMatches(changes,'111'),true);
   assert.equal(auditWebhookChannelMatches(changes,'222'),false);
   assert.equal(auditWebhookChannelMatches([{key:'name',new:'111'}],'111'),false);
+});
+
+test('Contadores têm limites e liberam chaves após expiração', () => {
+  const c = new SlidingCounter(1000, 2, 3);
+  for (let i=0;i<6;i++) assert.equal(c.record('a',i),Math.min(i+1,3));
+  assert.equal(c.record('b',6),1);
+  assert.equal(c.record('c',7),0);
+  assert.equal(c.record('a',8),3);
+  assert.equal(c.record('c',2000),1);
+  assert.equal(c.record('a',2001),1);
+});
+test('Consultas simultâneas são compartilhadas; novas consultas não usam respostas antigas', async () => {
+  const flight = new SingleFlight();
+  let calls = 0;
+  const work = async () => ++calls;
+  const first = flight.run('guild:a',work);
+  const second = flight.run('guild:a',work);
+  assert.equal(first,second);
+  assert.deepEqual(await Promise.all([first,second]),[1,1]);
+  assert.equal(await flight.run('guild:a',work),2);
+  await assert.rejects(flight.run('guild:b',async()=>{throw new Error('fail')}));
+  assert.equal(await flight.run('guild:b',work),3);
 });
