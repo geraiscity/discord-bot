@@ -55,7 +55,7 @@ import {
 } from "./announcement-utils.js";
 import { completeOAuthVerification, handleVerificationButton } from "./verification.js";
 import { oauthVerificationConfigured, registerVerificationOAuthRoutes } from "./verification-oauth.js";
-import { closePersistence, persistenceMode, recordTicketEvent, recordTicketRating } from "./persistence.js";
+import { cachedPersistenceMode, closePersistence, persistenceMode, recordTicketEvent, recordTicketRating } from "./persistence.js";
 import { buildAdminPanel, buildAdminSecurityConfigPanel, type AdminSection } from "./admin-panel.js";
 import { getRobloxBridgeStats, registerRobloxBridgeRoutes, robloxBridgeConfigured } from "./roblox-bridge.js";
 import {
@@ -1583,14 +1583,15 @@ async function handleInteraction(interaction: Interaction) {
       return;
     }
 
-    const result = await shield.panelAction(interaction.guild, interaction.user.id, action);
     const stateChanging = new Set(["toggle", "mode", "safe", "snapshot_create", "release", "test", "verification_disable"]);
     if (stateChanging.has(action)) {
+      await interaction.deferUpdate();
+      const result = await shield.panelAction(interaction.guild, interaction.user.id, action);
       const onConfigPage = ["bot_list", "team_list", "verification_status", "verification_disable"].includes(action);
       if (onConfigPage) {
-        await interaction.update(buildAdminSecurityConfigPanel(interaction.guild, shield.panelState()));
+        await interaction.editReply(buildAdminSecurityConfigPanel(interaction.guild, shield.panelState()));
       } else {
-        await interaction.update(await buildAdminPanel(client, interaction.guild, "security", shield.panelState()));
+        await interaction.editReply(await buildAdminPanel(client, interaction.guild, "security", shield.panelState()));
       }
       if (result.content || result.embeds?.length) {
         await interaction.followUp({ content: result.content, embeds: result.embeds, ephemeral: true });
@@ -1598,7 +1599,9 @@ async function handleInteraction(interaction: Interaction) {
       return;
     }
 
-    await interaction.reply({ content: result.content, embeds: result.embeds, ephemeral: true });
+    await interaction.deferReply({ ephemeral: true });
+    const result = await shield.panelAction(interaction.guild, interaction.user.id, action);
+    await interaction.editReply({ content: result.content, embeds: result.embeds });
     return;
   }
 
@@ -1947,7 +1950,7 @@ async function respondHealth(
   res: express.Response
 ) {
   const connected = client.isReady();
-  const storage = await persistenceMode();
+  const storage = cachedPersistenceMode();
 
   res.status(connected ? 200 : 503).json({
     service: "Gerais City RP Bot",
@@ -1970,7 +1973,7 @@ async function respondHealth(
 app.get("/", respondHealth);
 app.get("/health", respondHealth);
 
-app.listen(PORT, "0.0.0.0", () => {
+const httpServer = app.listen(PORT, "0.0.0.0", () => {
   console.log(
     `Health monitor do Gerais Bot disponível na porta ${PORT}`
   );
@@ -1985,10 +1988,12 @@ async function shutdown(signal: string): Promise<void> {
 
   console.log(`Encerramento gracioso iniciado por ${signal}.`);
 
+  httpServer.close();
+  httpServer.closeIdleConnections();
   client.destroy();
-
-  await closePersistence();
-
+  const deadline = setTimeout(() => process.exit(1), 25_000);
+  deadline.unref();
+  try { await closePersistence(); } finally { clearTimeout(deadline); }
   process.exit(0);
 }
 
@@ -1999,26 +2004,6 @@ process.once("SIGTERM", () => {
 process.once("SIGINT", () => {
   void shutdown("SIGINT");
 });
-
-console.log("[DISCORD] Testando endpoint do Gateway...");
-
-try {
-  const response = await fetch("https://discord.com/api/v10/gateway");
-
-  console.log(
-    `[DISCORD] GET /gateway respondeu HTTP ${response.status}`
-  );
-
-  if (response.ok) {
-    const data = (await response.json()) as { url?: string };
-
-    console.log(
-      `[DISCORD] ✅ Gateway encontrado: ${data.url ?? "não informado"}`
-    );
-  }
-} catch (error) {
-  console.error("[DISCORD] ❌ Erro ao acessar Gateway:", error);
-}
 
 console.log("[DISCORD] Iniciando conexão com o Gateway...");
 
