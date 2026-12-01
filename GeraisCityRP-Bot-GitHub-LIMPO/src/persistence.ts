@@ -17,6 +17,7 @@ let retryTimer: NodeJS.Timeout | null = null;
 let rejectedWrites = 0;
 let lastWriteWarning = 0;
 let databaseHealthy = false;
+let nextRecoveryAt = 0;
 
 function databaseUrl(): string {
   return process.env.DATABASE_URL?.trim() ?? "";
@@ -39,6 +40,7 @@ async function initializePool(): Promise<PgPool | null> {
   });
 
   candidate.on("error", (error) => {
+    databaseHealthy = false;
     if (Date.now() - lastPoolWarningAt >= 30_000) {
       lastPoolWarningAt = Date.now();
       console.error("Conexão ociosa PostgreSQL interrompida:", error.message);
@@ -195,7 +197,7 @@ async function insertEntry(db: PgPool, entry: OutboxEntry): Promise<void> {
 }
 
 export function flushPersistence(): Promise<void> {
-  if (closing) return Promise.resolve();
+  if (closing || Date.now() < nextRecoveryAt) return Promise.resolve();
   if (flushPromise) return flushPromise;
   flushPromise = (async () => {
     if (!databaseUrl()) return;
@@ -208,6 +210,7 @@ export function flushPersistence(): Promise<void> {
     databaseHealthy = true;
   })().catch(error => {
     databaseHealthy = false;
+    nextRecoveryAt = Date.now() + 15_000;
     if (Date.now() - lastPoolWarningAt >= 30_000) {
       lastPoolWarningAt = Date.now();
       console.error("[PERSISTÊNCIA] Recuperação pausada; registros locais preservados:", error instanceof Error ? error.name : "erro");
