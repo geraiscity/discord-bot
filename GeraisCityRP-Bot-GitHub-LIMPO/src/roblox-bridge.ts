@@ -62,6 +62,7 @@ const stats: BridgeStats = {
 
 const recentEvents: RobloxBridgeEvent[] = [];
 const dedupe = new Map<string, { at: number; id: string }>();
+const pendingIds = new Set<string>();
 const MAX_DEDUPE = 50_000;
 const MAX_RATE_KEYS = 5_000;
 const MAX_IN_FLIGHT = 64;
@@ -426,7 +427,7 @@ export function registerRobloxBridgeRoutes(app: Express, client: Client): void {
       res.status(202).json({ ok: true, duplicate: true, id: previous.id });
       return;
     }
-    if (inFlight >= MAX_IN_FLIGHT || (dedupeKey && !previous && dedupe.size >= MAX_DEDUPE)) {
+    if ((dedupeKey && pendingIds.has(dedupeKey)) || inFlight >= MAX_IN_FLIGHT || (dedupeKey && !previous && dedupe.size >= MAX_DEDUPE)) {
       stats.rejected += 1;
       res.set("Retry-After", "5").status(503).json({ ok: false, error: "bridge_busy" });
       return;
@@ -436,11 +437,10 @@ export function registerRobloxBridgeRoutes(app: Express, client: Client): void {
       res.set("Retry-After", "60").status(429).json({ ok: false, error: "rate_limited" });
       return;
     }
-    if (dedupeKey) dedupe.set(dedupeKey, { at: now, id: event.id });
+    if (dedupeKey) pendingIds.add(dedupeKey);
     inFlight++;
-
-    remember(event);
-    const persisted = recordRobloxEvent({
+    try {
+      await recordRobloxEvent({
       id: event.id,
       guildId: process.env.ROBLOX_BRIDGE_GUILD_ID?.trim() || process.env.DISCORD_GUILD_ID?.trim() || "auto",
       eventType: event.event,
@@ -451,10 +451,16 @@ export function registerRobloxBridgeRoutes(app: Express, client: Client): void {
       jobId: event.server?.jobId ?? null,
       payload: { player: event.player ?? null, server: event.server ?? null, data: event.data },
       createdAt: event.receivedAt,
-    });
-    void Promise.allSettled([persisted, dispatch(client, event)]).then(results => {
-      for (const result of results) if (result.status === "rejected") console.error("[ROBLOX] Falha no processamento de evento", event.id);
-    }).finally(() => { inFlight--; });
+      });
+    } catch {
+      inFlight--;
+      stats.rejected++;
+      res.set("Retry-After", "5").status(503).json({ ok: false, error: "storage_unavailable" });
+      return;
+    } finally { if (dedupeKey) pendingIds.delete(dedupeKey); }
+    if (dedupeKey) dedupe.set(dedupeKey, { at: now, id: event.id });
+    remember(event);
+    void dispatch(client, event).catch(() => console.error("[ROBLOX] Falha de entrega", event.id)).finally(() => { inFlight--; });
     res.status(202).json({ ok: true, id: event.id, severity: event.severity });
   });
 
