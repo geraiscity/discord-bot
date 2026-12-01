@@ -1049,7 +1049,7 @@ function roleIdsFromPanelMessage(message: Message): string[] {
 }
 
 async function handleInteraction(interaction: Interaction) {
-  if (interaction.guildId && (config.guildId ? interaction.guildId !== config.guildId : !shield.isTargetGuild(interaction.guildId))) {
+  if (interaction.guildId && (!shield.isTargetGuild(interaction.guildId) || (config.guildId && interaction.guildId !== config.guildId))) {
     if (interaction.isRepliable()) await interaction.reply({ content: "Este recurso está indisponível neste servidor.", ephemeral: true });
     return;
   }
@@ -1771,12 +1771,20 @@ client.once(Events.ClientReady, async (readyClient) => {
     }
     const rest = new REST({ version: "10" }).setToken(config.token);
     const applicationId = readyClient.user.id;
-    const configuredGuildId = config.guildId;
+    const configuredGuildId = config.guildId || securityEnvironment.guildId;
+    if (config.guildId && securityEnvironment.guildId && config.guildId !== securityEnvironment.guildId) {
+      console.error("[COMANDOS] DISCORD_GUILD_ID e SECURITY_GUILD_ID divergentes; sincronização cancelada.");
+      return;
+    }
     if (configuredGuildId && !readyClient.guilds.cache.has(configuredGuildId)) {
       console.error(`[COMANDOS] DISCORD_GUILD_ID (${configuredGuildId}) inválido ou indisponível; sincronização cancelada.`);
       return;
     }
-    const guildIds = configuredGuildId ? [configuredGuildId] : [...readyClient.guilds.cache.keys()];
+    const guildIds = configuredGuildId ? [configuredGuildId] : [...readyClient.guilds.cache.keys()].filter(id => shield.isTargetGuild(id));
+    if (guildIds.length !== 1) {
+      console.error("[COMANDOS] Defina um único servidor autorizado; sincronização cancelada.");
+      return;
+    }
 
     const result = await syncBotCommands({
       guildIds,
