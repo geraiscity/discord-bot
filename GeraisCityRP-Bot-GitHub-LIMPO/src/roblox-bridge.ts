@@ -239,19 +239,25 @@ function buildEventEmbed(event: RobloxBridgeEvent): EmbedBuilder {
   const playerName = event.player?.displayName || event.player?.username || "Não informado";
   const embed = new EmbedBuilder()
     .setColor(event.severity === "critical" ? 0xed4245 : event.severity === "suspicious" ? 0xf47b20 : CATEGORY_COLOR[event.category])
-    .setAuthor({ name: `GERAIS CITY • ${CATEGORY_LABEL[event.category]}` })
+    .setAuthor({ name: `ROBLOX • ${CATEGORY_LABEL[event.category]}` })
     .setTitle(`${event.severity === "critical" ? "🚨 " : event.severity === "suspicious" ? "⚠️ " : ""}${eventTitle(event)}`)
     .setFooter({ text: `Evento ${event.id} • ${event.severity.toUpperCase()}` })
     .setTimestamp(event.receivedAt);
 
-  const fields: Array<{ name: string; value: string; inline?: boolean }> = [];
+  const fields: Array<{ name: string; value: string; inline?: boolean }> = [
+    { name: "Tipo de evento", value: event.event, inline: true },
+    { name: "Recebido em", value: `<t:${Math.floor(event.receivedAt / 1000)}:F>`, inline: true },
+  ];
   if (event.player?.userId || event.player?.username || event.player?.displayName) {
     fields.push({ name: "Jogador", value: `${playerName}${event.player?.username && event.player.username !== playerName ? ` (@${event.player.username})` : ""}`, inline: true });
     if (event.player.userId) fields.push({ name: "UserId", value: `\`${event.player.userId}\``, inline: true });
   }
   if (event.server?.name || event.server?.jobId) {
-    fields.push({ name: "Servidor", value: event.server?.name || `\`${event.server?.jobId?.slice(0, 32)}\``, inline: true });
+    fields.push({ name: "Servidor", value: event.server?.name || "Nome indisponível", inline: true });
   }
+
+  if (event.server?.jobId) fields.push({ name: "JobId", value: `\`${event.server.jobId}\`` });
+  if (event.server?.placeId) fields.push({ name: "PlaceId", value: `\`${event.server.placeId}\``, inline: true });
 
   const data = event.data;
   if (event.category === "economy") {
@@ -273,11 +279,14 @@ function buildEventEmbed(event: RobloxBridgeEvent): EmbedBuilder {
     if (location) fields.push({ name: "Local", value: location, inline: false });
   }
 
-  const preferredKeys = ["action", "reason", "source", "item", "quantity", "vehicle", "speed", "distance", "remote", "details"];
+  const preferredKeys = ["action", "reason", "source", "item", "quantity", "vehicle", "vehicleId", "speed", "distance", "location", "remote", "targetUserId", "targetUsername", "transactionId", "sessionSeconds", "result"];
+  const labels: Record<string, string> = { action: "Ação", reason: "Motivo", source: "Origem", item: "Item", quantity: "Quantidade", vehicle: "Veículo", vehicleId: "ID do veículo", speed: "Velocidade", distance: "Distância", location: "Local", remote: "Remote", targetUserId: "ID do alvo", targetUsername: "Nome do alvo", transactionId: "ID da transação", sessionSeconds: "Sessão (segundos)", result: "Resultado informado" };
   for (const key of preferredKeys) {
     if (fields.length >= 20) break;
-    const value = fieldValue(data[key]);
-    if (value) fields.push({ name: key.charAt(0).toUpperCase() + key.slice(1), value, inline: value.length < 60 });
+    const raw = data[key];
+    if (raw !== null && typeof raw === "object") continue; // Não expor payloads arbitrários.
+    const value = fieldValue(raw);
+    if (value) fields.push({ name: labels[key] ?? key, value: /(?:senha|password|token|secret|segredo|bearer|api[_ -]?key)/i.test(value) ? "Omitido por segurança" : value, inline: value.length < 60 });
   }
 
   if (!fields.length) {
@@ -332,17 +341,18 @@ async function dispatch(client: Client, event: RobloxBridgeEvent): Promise<void>
   if (!guild) throw new Error("Servidor Discord do Roblox Bridge indisponível.");
   const generalId = process.env.ROBLOX_LOG_CHANNEL_ID?.trim() || process.env.GERAIS_LOG_CHANNEL_ID?.trim();
   const securityId = process.env.SECURITY_ALERT_CHANNEL_ID?.trim() || process.env.SECURITY_LOG_CHANNEL_ID?.trim();
-  if (!shouldSendSecurity(event) && !shouldSendGeneral(event)) return;
+  const specificId = process.env[`ROBLOX_LOG_${event.category.toUpperCase()}_CHANNEL_ID`]?.trim();
+  if (!shouldSendSecurity(event) && !shouldSendGeneral(event) && !specificId) return;
   const embed = buildEventEmbed(event);
 
   if (shouldSendSecurity(event)) {
-    const channel = await resolveTextChannel(client, guild, securityId);
+    const channel = await resolveTextChannel(client, guild, securityId || (event.category === "security" ? specificId : undefined));
     if (!channel) throw new Error("Canal privado de segurança Roblox indisponível.");
     await channel.send({ embeds: [embed], allowedMentions: { parse: [] } });
     return;
   }
-  if (shouldSendGeneral(event)) {
-    const channel = await resolveTextChannel(client, guild, generalId);
+  if (shouldSendGeneral(event) || specificId) {
+    const channel = await resolveTextChannel(client, guild, specificId || generalId);
     if (!channel) throw new Error("Canal privado de logs Roblox indisponível.");
     await channel.send({ embeds: [embed], allowedMentions: { parse: [] } });
   }
