@@ -1,13 +1,23 @@
 import {
   ChannelType,
+  InteractionContextType,
   PermissionFlagsBits,
   SlashCommandBuilder,
 } from "discord.js";
 
+export const commandPermissions: Readonly<Record<string, bigint>> = {
+  painel: PermissionFlagsBits.ManageChannels,
+  "painel-admin": PermissionFlagsBits.ManageGuild,
+  "reaction-role": PermissionFlagsBits.ManageRoles,
+  anunciar: PermissionFlagsBits.ManageMessages,
+  divulgar: PermissionFlagsBits.ManageMessages,
+};
+
 export const commandDefinitions = [
   new SlashCommandBuilder()
+    .setContexts(InteractionContextType.Guild)
     .setName("painel")
-    .setDescription("Publica painéis de atendimento do Gerais City.")
+    .setDescription("Publica painéis de atendimento do servidor.")
     .setDefaultMemberPermissions(PermissionFlagsBits.ManageChannels.toString())
     .addSubcommand((sub) =>
       sub
@@ -23,11 +33,13 @@ export const commandDefinitions = [
     ),
 
   new SlashCommandBuilder()
+    .setContexts(InteractionContextType.Guild)
     .setName("painel-admin")
     .setDescription("Abre o Gerais Control Center privado.")
     .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild.toString()),
 
   new SlashCommandBuilder()
+    .setContexts(InteractionContextType.Guild)
     .setName("reaction-role")
     .setDescription("Publica o painel padrão de cargos no canal atual.")
     .setDefaultMemberPermissions(PermissionFlagsBits.ManageRoles.toString())
@@ -39,6 +51,7 @@ export const commandDefinitions = [
     .addRoleOption((option) => option.setName("cargo_6").setDescription("Sexto cargo do painel.").setRequired(false)),
 
   new SlashCommandBuilder()
+    .setContexts(InteractionContextType.Guild)
     .setName("anunciar")
     .setDescription("Cria um anúncio e abre um seletor único para fotos ou vídeo.")
     .setDefaultMemberPermissions(PermissionFlagsBits.ManageMessages.toString())
@@ -48,6 +61,7 @@ export const commandDefinitions = [
     .addRoleOption((option) => option.setName("mencao").setDescription("Cargo a mencionar (opcional; nunca menciona @everyone).").setRequired(false)),
 
   new SlashCommandBuilder()
+    .setContexts(InteractionContextType.Guild)
     .setName("divulgar")
     .setDescription("Publica vídeos e lives com layout vermelho pronto.")
     .setDefaultMemberPermissions(PermissionFlagsBits.ManageMessages.toString())
