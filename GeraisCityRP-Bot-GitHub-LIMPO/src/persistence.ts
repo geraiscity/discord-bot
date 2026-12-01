@@ -261,15 +261,22 @@ export async function recordTicketRating(input: {
   ticketId: string;
   userId: string;
   rating: number;
-}): Promise<void> {
+}): Promise<boolean> {
+  if (!Number.isInteger(input.rating) || input.rating < 1 || input.rating > 5) return false;
   const db = await getPool();
-  if (!db) return;
-  await db.query(
-    `insert into gerais_ticket_ratings (guild_id, ticket_id, user_id, rating)
-     values ($1, $2, $3, $4)
-     on conflict (ticket_id, user_id) do update set rating = excluded.rating, created_at = now()`,
-    [input.guildId, input.ticketId, input.userId, input.rating],
-  ).catch((error) => console.error("Falha ao persistir avaliação de ticket:", error));
+  if (!db) return false;
+  try {
+    await db.query(
+      `insert into gerais_ticket_ratings (guild_id, ticket_id, user_id, rating)
+       values ($1, $2, $3, $4)
+       on conflict (ticket_id, user_id) do nothing`,
+      [input.guildId, input.ticketId, input.userId, input.rating],
+    );
+    return true;
+  } catch (error) {
+    console.error("Falha ao persistir avaliação de ticket:", error);
+    return false;
+  }
 }
 
 export async function recordVerificationEvent(input: {
