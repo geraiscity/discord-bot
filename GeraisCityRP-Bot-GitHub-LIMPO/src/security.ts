@@ -40,6 +40,7 @@ import {
   loadRecentSecurityIncidents,
   loadStateFromDatabase,
   persistSecurityIncident,
+  recordAuditEvent,
   persistenceMode,
   saveStateToDatabase,
 } from "./persistence.js";
@@ -152,6 +153,7 @@ interface Incident {
 }
 
 interface PersistedState {
+  updatedAt?: number;
   enabled?: boolean;
   mode?: SecurityMode;
   logChannelId?: string;
@@ -198,6 +200,7 @@ export class GeraisShield {
   private readonly trustedAdminIds = new Set(securityEnvironment.trustedAdminIds);
   private incidents: Incident[] = [];
   private saveTimer: NodeJS.Timeout | null = null;
+  private saveChain: Promise<void> = Promise.resolve();
   private readonly snapshotTimers = new Map<string, NodeJS.Timeout>();
   private lastUrgentAt = 0;
   private autoRestoreRunning = false;
@@ -472,9 +475,10 @@ export class GeraisShield {
 
   async initialize(): Promise<void> {
     let stored = await loadStateFromDatabase<PersistedState>(databaseStateKey());
-    if (!stored) {
+    {
       try {
-        stored = JSON.parse(await readFile(STATE_FILE, "utf8")) as PersistedState;
+        const local = JSON.parse(await readFile(STATE_FILE, "utf8")) as PersistedState;
+        if (local && (!stored || (local.updatedAt ?? 0) > (stored.updatedAt ?? 0))) stored = local;
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") console.error("Gerais Shield Final: estado anterior inválido ou inacessível:", error);
       }
@@ -494,7 +498,7 @@ export class GeraisShield {
     }
     if (securityEnvironment.guildId) {
       const databaseIncidents = await loadRecentSecurityIncidents(securityEnvironment.guildId, 200);
-      if (databaseIncidents.length) this.incidents = databaseIncidents.slice(-200);
+      this.incidents = [...new Map([...databaseIncidents, ...this.incidents].map(item => [item.id, item])).values()].sort((a,b) => a.createdAt - b.createdAt).slice(-200);
     }
     if (!securityEnvironment.ownerId || !validSnowflake(securityEnvironment.ownerId)) {
       this.enabled = false;
@@ -519,9 +523,15 @@ export class GeraisShield {
     if (this.saveTimer) return;
     this.saveTimer = setTimeout(() => {
       this.saveTimer = null;
-      void this.save();
+      this.saveChain = this.saveChain.then(() => this.save());
     }, 1500);
     this.saveTimer.unref();
+  }
+
+  async flushState(): Promise<void> {
+    if (this.saveTimer) { clearTimeout(this.saveTimer); this.saveTimer = null; }
+    this.saveChain = this.saveChain.then(() => this.save());
+    await this.saveChain;
   }
 
   private async save(): Promise<void> {
@@ -529,6 +539,7 @@ export class GeraisShield {
       await mkdir(dirname(STATE_FILE), { recursive: true });
       const tempfile = `${STATE_FILE}.${process.pid}.tmp`;
       const state: PersistedState = {
+        updatedAt: Date.now(),
         enabled: this.enabled,
         mode: this.mode,
         logChannelId: this.logChannelId,
@@ -567,7 +578,10 @@ export class GeraisShield {
     const observedAt = presentation.observedAt ?? Date.now();
     const eventId = randomUUID();
     const id = (presentation.category && process.env[`AUDIT_${presentation.category}_CHANNEL_ID`]?.trim()) || process.env.GERAIS_LOG_CHANNEL_ID?.trim() || process.env.TICKET_LOG_CHANNEL_ID?.trim() || this.logChannelId;
-    if (!id || !this.isTargetGuild(guild.id)) return;
+    if (!this.isTargetGuild(guild.id)) return;
+    await recordAuditEvent({ id: eventId, guildId: guild.id, category: presentation.category ?? "SYSTEM", title, createdAt: observedAt,
+      payload: { details, fields: presentation.fields ?? [], severity: presentation.severity ?? "info", evidence: presentation.evidence ? { ...presentation.evidence, reason: safeAuditReason(presentation.evidence.reason) } : null } });
+    if (!id) return;
     const channel = await guild.channels.fetch(id).catch(() => null);
     const me = guild.members.me;
     if (channel?.type !== ChannelType.GuildText ||
