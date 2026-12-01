@@ -9,6 +9,20 @@ on:
 jobs:
   validate:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: bot
+          POSTGRES_PASSWORD: bot_test_only
+          POSTGRES_DB: bot_integration
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U bot -d bot_integration"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     defaults:
       run:
         working-directory: GeraisCityRP-Bot-GitHub-LIMPO
@@ -29,3 +43,8 @@ jobs:
         run: npm run typecheck
       - name: Tests
         run: npm test
+      - name: PostgreSQL recovery integration
+        env:
+          RUN_POSTGRES_INTEGRATION: "1"
+          TEST_DATABASE_URL: postgresql://bot:bot_test_only@127.0.0.1:5432/bot_integration
+        run: node --test tests/postgres-recovery.integration.mjs
