@@ -90,7 +90,7 @@ function ticketCounts(guild: Guild): { open: number; claimed: number; purchases:
 export function buildAdminSecurityConfigPanel(guild: Guild, state: SecurityPanelState) {
   const embed = new EmbedBuilder()
     .setColor(0x2b2d31)
-    .setAuthor({ name: "GERAIS CITY • SECURITY CENTER" })
+    .setAuthor({ name: "SECURITY CENTER" })
     .setTitle("⚙️ Configurações do Shield")
     .setDescription("As configurações que antes ficavam espalhadas em `/seguranca` agora ficam aqui dentro do Painel Admin.")
     .addFields(
@@ -140,9 +140,9 @@ export async function buildAdminPanel(
   if (section === "roblox") {
     const embed = new EmbedBuilder()
       .setColor(0x3498db)
-      .setAuthor({ name: "GERAIS CITY • CONTROL CENTER" })
+      .setAuthor({ name: "CONTROL CENTER" })
       .setTitle("🎮 Roblox Bridge")
-      .setDescription("Visão operacional da comunicação Roblox → Gerais Bot.")
+      .setDescription("Visão operacional da comunicação Roblox → Bot.")
       .addFields(
         { name: "Bridge", value: robloxBridgeConfigured() ? "🟢 Configurado" : "🔴 Sem ROBLOX_BRIDGE_SECRET", inline: true },
         { name: "Eventos recebidos", value: String(bridge.received), inline: true },
@@ -167,11 +167,11 @@ export async function buildAdminPanel(
       : "Nenhum evento Roblox recebido desde que o bot ligou.";
     const embed = new EmbedBuilder()
       .setColor(0x5865f2)
-      .setAuthor({ name: "GERAIS CITY • LOG CENTER" })
+      .setAuthor({ name: "LOG CENTER" })
       .setTitle("📋 Eventos recentes")
       .setDescription(lines.slice(0, 3900))
       .addFields(
-        { name: "gerais-logs", value: process.env.GERAIS_LOG_CHANNEL_ID ? `<#${process.env.GERAIS_LOG_CHANNEL_ID}>` : "Não configurado", inline: true },
+        { name: "Logs gerais", value: process.env.GERAIS_LOG_CHANNEL_ID ? `<#${process.env.GERAIS_LOG_CHANNEL_ID}>` : "Não configurado", inline: true },
         { name: "security-alerts", value: process.env.SECURITY_ALERT_CHANNEL_ID ? `<#${process.env.SECURITY_ALERT_CHANNEL_ID}>` : process.env.SECURITY_LOG_CHANNEL_ID ? `<#${process.env.SECURITY_LOG_CHANNEL_ID}>` : "Não configurado", inline: true },
         { name: "transcripts", value: process.env.TRANSCRIPT_CHANNEL_ID ? `<#${process.env.TRANSCRIPT_CHANNEL_ID}>` : process.env.TICKET_LOG_CHANNEL_ID ? `<#${process.env.TICKET_LOG_CHANNEL_ID}>` : "Não configurado", inline: true },
       )
@@ -182,7 +182,7 @@ export async function buildAdminPanel(
   if (section === "tickets") {
     const embed = new EmbedBuilder()
       .setColor(0xfee75c)
-      .setAuthor({ name: "GERAIS CITY • CONTROL CENTER" })
+      .setAuthor({ name: "CONTROL CENTER" })
       .setTitle("🎫 Tickets")
       .addFields(
         { name: "Abertos", value: String(tickets.open), inline: true },
@@ -207,8 +207,8 @@ export async function buildAdminPanel(
     };
     const embed = new EmbedBuilder()
       .setColor(state.enabled ? (state.safeMode ? 0xfee75c : 0x57f287) : 0x747f8d)
-      .setAuthor({ name: "GERAIS CITY • SECURITY CENTER" })
-      .setTitle("🛡️ Gerais Shield")
+      .setAuthor({ name: "SECURITY CENTER" })
+      .setTitle("🛡️ Shield")
       .setDescription("Todos os controles principais de segurança ficam aqui. O slash command `/seguranca` foi removido para deixar a lista de comandos limpa.")
       .addFields(
         { name: "Estado", value: state.enabled ? "🟢 Ativo" : "🔴 Desativado", inline: true },
@@ -227,18 +227,18 @@ export async function buildAdminPanel(
 
   const embed = new EmbedBuilder()
     .setColor(0xFFD700)
-    .setAuthor({ name: "GERAIS CITY • CONTROL CENTER" })
+    .setAuthor({ name: "CONTROL CENTER" })
     .setTitle("⚙️ Painel Administrativo")
     .setDescription("Central privada do Discord + Roblox. Use os botões abaixo para navegar sem criar dezenas de comandos e canais.")
     .addFields(
-      { name: "Gerais Bot", value: client.isReady() ? `🟢 Online • ${client.ws.ping}ms` : "🔴 Desconectado", inline: true },
+      { name: "Bot", value: client.isReady() ? `🟢 Online • ${client.ws.ping}ms` : "🔴 Desconectado", inline: true },
       { name: "Uptime", value: uptimeText(Math.floor(process.uptime())), inline: true },
       { name: "Persistência", value: persistence, inline: true },
       { name: "Roblox Bridge", value: robloxBridgeConfigured() ? `🟢 ${bridge.received} eventos` : "🟡 Aguardando configuração", inline: true },
       { name: "Tickets abertos", value: String(tickets.open), inline: true },
       { name: "Alertas Roblox", value: String(bridge.securityAlerts + bridge.economyAlerts), inline: true },
     )
-    .setFooter({ text: "Gerais City RP • Administração integrada" })
+    .setFooter({ text: "Administração integrada" })
     .setTimestamp();
   return { embeds: [embed], components: navigation("home") };
 }
