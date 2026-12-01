@@ -247,7 +247,7 @@ async function restoreSnapshotUnlocked(guild: Guild, snapshot: GuildSnapshot): P
       hoist: saved.hoist,
       permissions: BigInt(saved.permissions),
       mentionable: saved.mentionable,
-      reason: "Gerais Shield Final: restauração de snapshot",
+      reason: "Shield: restauração de snapshot",
     }).catch(() => null);
     if (!created) throw new Error(`Não foi possível confirmar a criação do cargo ${saved.name}; restauração pausada para evitar duplicatas.`);
     journal.roles[saved.id] = created.id;
@@ -281,7 +281,7 @@ async function restoreSnapshotUnlocked(guild: Guild, snapshot: GuildSnapshot): P
       type: saved.type,
       parent,
       permissionOverwrites: overwrites,
-      reason: "Gerais Shield Final: restauração de snapshot",
+      reason: "Shield: restauração de snapshot",
     };
     if ([ChannelType.GuildText, ChannelType.GuildAnnouncement].includes(saved.type as ChannelType)) {
       options.topic = saved.topic ?? undefined;
@@ -304,7 +304,7 @@ async function restoreSnapshotUnlocked(guild: Guild, snapshot: GuildSnapshot): P
 
   const everyone = guild.roles.everyone;
   if (everyone.permissions.has(PermissionFlagsBits.Administrator)) {
-    await everyone.setPermissions(everyone.permissions.remove(PermissionFlagsBits.Administrator), "Gerais Shield Final: proteção do @everyone").catch(() => undefined);
+    await everyone.setPermissions(everyone.permissions.remove(PermissionFlagsBits.Administrator), "Shield: proteção do @everyone").catch(() => undefined);
   }
 
   return { rolesCreated, channelsCreated, skipped };
