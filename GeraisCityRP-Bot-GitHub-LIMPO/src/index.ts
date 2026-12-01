@@ -583,7 +583,19 @@ async function sendPartnershipLog(
   return channel.send(options).then(() => true).catch(() => false);
 }
 
+const ticketMutations = new Set<string>();
+async function withTicketMutation<T>(channelId: string, action: () => Promise<T>): Promise<T> {
+  if (ticketMutations.has(channelId)) throw new Error("Outra operação neste ticket está em andamento. Tente novamente.");
+  ticketMutations.add(channelId);
+  try { return await action(); }
+  finally { ticketMutations.delete(channelId); }
+}
+
 async function claimTicket(channel: TextChannel, userId: string): Promise<string> {
+  return withTicketMutation(channel.id, () => claimTicketUnlocked(channel, userId));
+}
+
+async function claimTicketUnlocked(channel: TextChannel, userId: string): Promise<string> {
   const meta = ticketMetaFromChannel(channel);
   if (!meta) return "Este canal não é um ticket reconhecido.";
   if (!isTicketStaff(channel.guild, userId)) return "Apenas a equipe pode assumir tickets.";
@@ -596,22 +608,38 @@ async function claimTicket(channel: TextChannel, userId: string): Promise<string
 }
 
 async function addTicketMember(channel: TextChannel, actorId: string, userId: string): Promise<string> {
+  return withTicketMutation(channel.id, () => addTicketMemberUnlocked(channel, actorId, userId));
+}
+
+async function addTicketMemberUnlocked(channel: TextChannel, actorId: string, userId: string): Promise<string> {
   const meta = ticketMetaFromChannel(channel);
   if (!meta) return "Este canal não é um ticket reconhecido.";
   if (!canManageTicketMembers(channel.guild, actorId, meta)) return "Somente a equipe autorizada pode adicionar pessoas a este ticket.";
   if (userId === meta.ownerId || userId === client.user?.id) return "Essa pessoa já possui acesso essencial ao ticket.";
   if (meta.addedUserIds.includes(userId)) return "Essa pessoa já foi adicionada ao ticket.";
+  if (meta.addedUserIds.length >= 20) return "Este ticket atingiu o limite de 20 convidados.";
   const member = await channel.guild.members.fetch(userId).catch(() => null);
   if (!member) return "Não encontrei essa pessoa no servidor.";
+  // Registra autorização antes de conceder acesso, para o Shield não revertê-la.
   meta.addedUserIds.push(userId);
-  await channel.permissionOverwrites.edit(userId, ticketMemberAccess, { reason: `Ticket Final: membro adicionado por ${actorId}` });
   await updateTicketTopic(channel, meta);
+  try {
+    await channel.permissionOverwrites.edit(userId, ticketMemberAccess, { reason: `Ticket Final: membro adicionado por ${actorId}` });
+  } catch (error) {
+    meta.addedUserIds = meta.addedUserIds.filter(id => id !== userId);
+    await updateTicketTopic(channel, meta).catch(rollback => console.error("[TICKETS] Falha ao desfazer autorização:", rollback));
+    throw error;
+  }
   void recordTicketEvent({ guildId: channel.guild.id, channelId: channel.id, ownerId: meta.ownerId, actorId, action: "member_add", payload: { userId } });
   await channel.send({ content: `➕ <@${userId}> foi adicionado ao atendimento por <@${actorId}>.`, allowedMentions: { users: [userId, actorId] } });
   return `<@${userId}> foi adicionado ao ticket.`;
 }
 
 async function removeTicketMember(channel: TextChannel, actorId: string, userId: string): Promise<string> {
+  return withTicketMutation(channel.id, () => removeTicketMemberUnlocked(channel, actorId, userId));
+}
+
+async function removeTicketMemberUnlocked(channel: TextChannel, actorId: string, userId: string): Promise<string> {
   const meta = ticketMetaFromChannel(channel);
   if (!meta) return "Este canal não é um ticket reconhecido.";
   if (!canManageTicketMembers(channel.guild, actorId, meta)) return "Somente a equipe autorizada pode remover pessoas deste ticket.";
@@ -627,16 +655,8 @@ async function removeTicketMember(channel: TextChannel, actorId: string, userId:
   return `<@${userId}> foi removido do ticket.`;
 }
 
-const closingTickets = new Set<string>();
-
 async function closeTicket(channel: TextChannel, actorId: string): Promise<void> {
-  if (closingTickets.has(channel.id)) throw new Error("Este ticket já está sendo fechado.");
-  closingTickets.add(channel.id);
-  try {
-    await archiveAndCloseTicket(channel, actorId);
-  } finally {
-    closingTickets.delete(channel.id);
-  }
+  return withTicketMutation(channel.id, () => archiveAndCloseTicket(channel, actorId));
 }
 
 async function archiveAndCloseTicket(channel: TextChannel, actorId: string): Promise<void> {
