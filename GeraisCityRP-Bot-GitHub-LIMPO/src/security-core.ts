@@ -157,3 +157,23 @@ export function auditRoleDeltaMatches(
     a.length === b.length && new Set(a).size === a.length && a.every(id => b.includes(id));
   return same(idsFor("$add"), addedIds) && same(idsFor("$remove"), removedIds);
 }
+
+/** Sinais fracos isolados geram alerta, não restrição automática de membro. */
+export function shouldTimeoutJoinRisk(input: JoinRiskInput, threshold: number): boolean {
+  return !input.isBot && input.joinsInWindow >= input.raidThreshold &&
+    input.accountAgeMs < 7 * 86_400_000 && scoreJoinRisk(input).score >= threshold;
+}
+
+export function shouldExtendTimeout(currentUntil: number | null | undefined, durationMs: number, now = Date.now()): boolean {
+  return (currentUntil ?? 0) < now + durationMs;
+}
+
+/** Exige correspondência exata da alteração de permissões antes de revertê-la. */
+export function auditPermissionChangeMatches(changes: readonly { key: string; old?: unknown; new?: unknown }[], before: bigint, after: bigint): boolean {
+  return changes.some(change => change.key === "permissions" && String(change.old) === before.toString() && String(change.new) === after.toString());
+}
+
+/** Sem identificação explícita do canal na auditoria, não autoriza remoção de webhook. */
+export function auditWebhookChannelMatches(changes: readonly { key: string; new?: unknown }[], channelId: string): boolean {
+  return changes.some(change => change.key === "channel_id" && change.new === channelId);
+}
