@@ -40,22 +40,44 @@ export function isPrivilegedPermissionChange(oldBits: bigint, newBits: bigint, c
 export class SlidingCounter {
   private readonly hits = new Map<string, number[]>();
   private readonly windowMs: number;
-  constructor(windowMs: number) {
-    if (windowMs <= 0) throw new Error("Janela inválida");
+  private readonly maxKeys: number;
+  private readonly maxSamples: number;
+  private lastCleanup = -Infinity;
+  constructor(windowMs: number, maxKeys = 20_000, maxSamples = 128) {
+    if (!Number.isFinite(windowMs) || windowMs <= 0 || !Number.isInteger(maxKeys) || maxKeys < 1 || !Number.isInteger(maxSamples) || maxSamples < 1) throw new Error("Limite de contador inválido");
     this.windowMs = windowMs;
+    this.maxKeys = maxKeys;
+    this.maxSamples = maxSamples;
   }
   record(key: string, time = Date.now()): number {
-    if (this.hits.size > 10_000) {
+    if (time - this.lastCleanup >= Math.min(this.windowMs, 30_000)) {
       for (const [itemKey, values] of this.hits) {
-        if (values[values.length - 1]! < time - this.windowMs) this.hits.delete(itemKey);
+        if (values[values.length - 1]! <= time - this.windowMs) this.hits.delete(itemKey);
       }
+      this.lastCleanup = time;
     }
-    const recent = (this.hits.get(key) ?? []).filter((value) => value > time - this.windowMs);
+    const previous = this.hits.get(key);
+    // Sob saturação, não expulsa registros ativos nem inventa uma infração.
+    if (!previous && this.hits.size >= this.maxKeys) return 0;
+    const recent = (previous ?? []).filter(value => value > time - this.windowMs);
     recent.push(time);
+    if (recent.length > this.maxSamples) recent.splice(0, recent.length - this.maxSamples);
     this.hits.set(key, recent);
     return recent.length;
   }
   clear(key: string): void { this.hits.delete(key); }
+}
+
+/** Compartilha somente requisições simultâneas, nunca respostas antigas. */
+export class SingleFlight<T> {
+  private readonly pending = new Map<string, Promise<T>>();
+  run(key: string, work: () => Promise<T>): Promise<T> {
+    const existing = this.pending.get(key);
+    if (existing) return existing;
+    const task = Promise.resolve().then(work).finally(() => this.pending.delete(key));
+    this.pending.set(key, task);
+    return task;
+  }
 }
 
 export function isProtectedChannel(channelId: string, topic: string | null | undefined, configuredIds: readonly string[]): boolean {
