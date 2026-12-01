@@ -13,7 +13,7 @@ import {
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { evaluateVerificationSignals } from "./verification-core.js";
-import { buildOauthAuthorizationUrl, oauthVerificationConfigured, type OAuthVerificationResult } from "./verification-oauth.js";
+import { buildOauthAuthorizationUrl, oauthVerificationConfigured, oauthVerificationRequested, type OAuthVerificationResult } from "./verification-oauth.js";
 import { loadStateFromDatabase, recordVerificationEvent, saveStateToDatabase } from "./persistence.js";
 
 const STATE_FILE = resolve(process.env.VERIFICATION_STATE_FILE || ".data/gerais-verification.json");
@@ -201,6 +201,10 @@ export async function handleVerificationButton(interaction: ButtonInteraction): 
   }
 
   const usingOAuth = oauthVerificationConfigured();
+  if (oauthVerificationRequested() && !usingOAuth) {
+    await interaction.editReply("A verificação OAuth2 está temporariamente indisponível. Avise a administração.");
+    return;
+  }
   const decision = evaluateVerification(member, { skipNative: usingOAuth });
   if (!decision.ok) {
     void recordVerificationEvent({
@@ -212,7 +216,7 @@ export async function handleVerificationButton(interaction: ButtonInteraction): 
       reason: decision.reason,
     });
     await interaction.editReply({
-            embeds: [
+      embeds: [
         new EmbedBuilder()
           .setColor(0xed4245)
           .setTitle("❌ Verificação não concluída")
@@ -234,7 +238,7 @@ export async function handleVerificationButton(interaction: ButtonInteraction): 
         .setURL(url),
     );
     await interaction.editReply({
-            embeds: [new EmbedBuilder()
+      embeds: [new EmbedBuilder()
         .setColor(0x5865f2)
         .setTitle("🔐 Última etapa da verificação")
         .setDescription("Sua conta já passou pela checagem de idade e triagem. Clique abaixo para o Discord confirmar **a mesma conta** e se o e-mail dela está verificado.\n\n**Privacidade:** o bot não salva nem exibe seu endereço de e-mail; guarda apenas o resultado da verificação.")
@@ -251,7 +255,7 @@ export async function handleVerificationButton(interaction: ButtonInteraction): 
   }
   void recordVerificationEvent({ guildId: interaction.guild.id, userId: interaction.user.id, approved: true, method: "native", accountAgeDays: decision.accountAgeDays });
   await interaction.editReply({
-        embeds: [
+    embeds: [
       new EmbedBuilder()
         .setColor(0x57f287)
         .setTitle("✅ Verificação concluída!")
