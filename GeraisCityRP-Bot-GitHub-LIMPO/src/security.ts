@@ -62,7 +62,7 @@ const CRITICAL_PERMISSIONS =
 
 const LOCKDOWN_MILLISECONDS = 15 * 60_000;
 const STATE_FILE = resolve(process.env.SECURITY_STATE_FILE || ".data/gerais-shield-final.json");
-const OWNER_COMMANDS = new Set(["painel-tickets", "reaction-role", "anunciar", "divulgar", "seguranca"]);
+const OWNER_COMMANDS = new Set(["painel", "painel-tickets", "reaction-role", "anunciar", "divulgar", "seguranca"]);
 
 function csv(name: string): string[] {
   return (process.env[name] ?? "").split(",").map((s) => s.trim()).filter(Boolean);
@@ -143,7 +143,10 @@ function databaseStateKey(): string {
 }
 
 export function isDangerousSelfRole(role: Role): boolean {
-  return (role.permissions.bitfield & CRITICAL_PERMISSIONS) !== 0n;
+  return role.id === role.guild.id || role.managed ||
+    securityEnvironment.allowedTicketRoleIds.includes(role.id) ||
+    securityEnvironment.allowedTicketRoleNames.includes(role.name.toLowerCase()) ||
+    (role.permissions.bitfield & CRITICAL_PERMISSIONS) !== 0n;
 }
 
 export class GeraisShield {
