@@ -18,6 +18,7 @@ import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import {
   AuditEntryDeduper,
+  SingleFlight,
   auditRoleDeltaMatches,
   auditPermissionChangeMatches,
   auditWebhookChannelMatches,
@@ -165,6 +166,8 @@ export class GeraisShield {
   private readonly destructive = new SlidingCounter(30_000);
   private readonly creations = new SlidingCounter(30_000);
   private readonly cooldown = new Map<string, number>();
+  private lastCooldownCleanup = 0;
+  private readonly auditRequests = new SingleFlight<Awaited<ReturnType<Guild['fetchAuditLogs']>>>();
   private readonly containmentInProgress = new Set<string>();
   private readonly auditDeduper = new AuditEntryDeduper();
   private pendingLockdown = false;
@@ -437,8 +440,12 @@ export class GeraisShield {
   private isCooling(key: string, intervalMs: number): boolean {
     const now = Date.now();
     if ((this.cooldown.get(key) ?? 0) > now) return true;
-    this.cooldown.set(key, now + intervalMs);
-    if (this.cooldown.size > 3000) for (const [id, expires] of this.cooldown) if (expires < now) this.cooldown.delete(id);
+    if (now - this.lastCooldownCleanup >= 15_000) {
+      for (const [id, expires] of this.cooldown) if (expires <= now) this.cooldown.delete(id);
+      this.lastCooldownCleanup = now;
+    }
+    // Limite de memória: mantém cooldowns existentes; ações novas seguem sem cache.
+    if (this.cooldown.size < 20_000 || this.cooldown.has(key)) this.cooldown.set(key, now + intervalMs);
     return false;
   }
 
@@ -1052,6 +1059,12 @@ export class GeraisShield {
     }
   }
 
+  private fetchAuditBatch(guild: Guild, type: AuditLogEvent) {
+    return this.auditRequests.run(`${guild.id}:${type}`, () => guild.fetchAuditLogs({ type, limit: 10 }));
+  }
+
+  forgetChannel(channelId: string): void { this.observedPrivateChannels.delete(channelId); }
+
   private async executorFromAudit(
     guild: Guild, type: AuditLogEvent, targetId: string,
     options: { dedupe?: boolean; matches?: (changes: readonly { key: string; old?: unknown; new?: unknown }[]) => boolean } = {},
@@ -1059,7 +1072,7 @@ export class GeraisShield {
     try {
       const observedAt = Date.now();
       await new Promise((done) => setTimeout(done, 900));
-      const entries = await guild.fetchAuditLogs({ type, limit: 10 });
+      const entries = await this.fetchAuditBatch(guild, type);
       const matches = entries.entries.filter((item) => item.targetId === targetId &&
         item.createdTimestamp >= observedAt - 5_000 && item.createdTimestamp <= Date.now() &&
         (!options.matches || options.matches(item.changes)));
@@ -1231,7 +1244,7 @@ export class GeraisShield {
     if (!this.isActive(channel.guild.id)) return;
     const observedAt = Date.now();
     await new Promise(done => setTimeout(done, 900));
-    const logs = await channel.guild.fetchAuditLogs({ type: AuditLogEvent.WebhookCreate, limit: 10 }).catch(() => null);
+    const logs = await this.fetchAuditBatch(channel.guild, AuditLogEvent.WebhookCreate).catch(() => null);
     const candidates = logs?.entries.filter(item =>
       item.createdTimestamp >= observedAt - 5_000 && item.createdTimestamp <= Date.now() &&
       auditWebhookChannelMatches(item.changes, channel.id));
@@ -1256,7 +1269,7 @@ export class GeraisShield {
     let actorId: string | null = null;
     for (const type of [AuditLogEvent.IntegrationCreate, AuditLogEvent.IntegrationUpdate, AuditLogEvent.IntegrationDelete]) {
       try {
-        const logs = await guild.fetchAuditLogs({ type, limit: 5 });
+        const logs = await this.fetchAuditBatch(guild, type);
         const entry = logs.entries.find((item) => Date.now() - item.createdTimestamp <= 15_000);
         if (entry) { actorId = entry.executorId ?? null; break; }
       } catch { /* ignore */ }
