@@ -16,7 +16,7 @@ export function checkConfiguration(env: Environment): ConfigIssue[] {
   for (const key of ["DISCORD_GUILD_ID", "SECURITY_GUILD_ID", "SECURITY_OWNER_ID", "TICKET_CATEGORY_ID", ...LOG_KEYS]) {
     if (get(key) && !SNOWFLAKE.test(get(key))) add("error", key, "ID Discord inválido.");
   }
-  for (const key of ["MODERATION_ROLE_IDS", "MODERATION_ROLE_ID", "SECURITY_ALLOWED_BOT_IDS", "SECURITY_TRUSTED_ADMIN_IDS"]) {
+  for (const key of ["MODERATION_ROLE_IDS", "MODERATION_ROLE_ID", "SECURITY_ALLOWED_BOT_IDS", "SECURITY_TRUSTED_ADMIN_IDS", "CITIZEN_ROLE_IDS"]) {
     if (get(key) && get(key).split(",").some(id => !SNOWFLAKE.test(id.trim()))) add("error", key, "Lista contém ID inválido.");
   }
   if (get("DISCORD_GUILD_ID") && get("SECURITY_GUILD_ID") && get("DISCORD_GUILD_ID") !== get("SECURITY_GUILD_ID")) {
