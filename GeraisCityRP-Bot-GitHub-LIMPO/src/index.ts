@@ -28,6 +28,7 @@ import {
   StringSelectMenuBuilder,
   StringSelectMenuInteraction,
   PermissionFlagsBits,
+  OverwriteType,
   REST,
   Routes,
   TextChannel,
@@ -39,13 +40,16 @@ import express from "express";
 import { buildMediaPromo } from "./media-promo.js";
 import { GeraisShield, isDangerousSelfRole, securityEnvironment } from "./security.js";
 import { getMediaPromoInfo, type MediaPromoKind } from "./media-promo-utils.js";
-import { commandDefinitions } from "./commands.js";
+import { commandDefinitions, commandPermissions } from "./commands.js";
 import { syncBotCommands, type RegisteredGlobalCommand } from "./command-sync.js";
 import { colorFromOption, config } from "./config.js";
+import { checkConfiguration } from "./config-check.js";
+import { inspectGuildConfiguration, type LogDestination } from "./deployment-check.js";
 import { buildTicketTopic, parseTicketTopic, type TicketMeta } from "./ticket-meta.js";
 import {
   MAX_ANNOUNCEMENT_IMAGE_BYTES,
   MAX_ANNOUNCEMENT_MEDIA_BYTES,
+  MAX_ANNOUNCEMENT_TOTAL_BYTES,
   MAX_ANNOUNCEMENT_MEDIA_ITEMS,
   announcementImageName,
   announcementMediaName,
@@ -54,7 +58,7 @@ import {
 } from "./announcement-utils.js";
 import { completeOAuthVerification, handleVerificationButton } from "./verification.js";
 import { oauthVerificationConfigured, registerVerificationOAuthRoutes } from "./verification-oauth.js";
-import { closePersistence, persistenceMode, recordTicketEvent, recordTicketRating } from "./persistence.js";
+import { cachedPersistenceMode, closePersistence, persistenceMode, startPersistenceRecovery, persistenceQueueStats, recordTicketEvent, recordTicketRating } from "./persistence.js";
 import { buildAdminPanel, buildAdminSecurityConfigPanel, type AdminSection } from "./admin-panel.js";
 import { getRobloxBridgeStats, registerRobloxBridgeRoutes, robloxBridgeConfigured } from "./roblox-bridge.js";
 import {
@@ -69,7 +73,7 @@ function isTicketType(value: string): value is TicketType {
 }
 
 // Canal exclusivo para auditoria dos tickets da categoria Parcerias.
-const PARTNERSHIP_LOG_CHANNEL_ID = "1568070781391470734";
+const PARTNERSHIP_LOG_CHANNEL_ID = process.env.TICKET_LOG_PARTNERSHIPS_CHANNEL_ID?.trim() || "1568070781391470734";
 
 const ticketTypes: Array<{
   id: TicketType;
@@ -99,7 +103,7 @@ const ticketTypes: Array<{
     id: "compras",
     label: "Compras",
     emoji: "🛒",
-    description: "Atendimento para produtos e compras do Gerais City.",
+    description: "Atendimento para produtos e compras do servidor.",
   },
   {
     id: "parcerias",
@@ -108,6 +112,14 @@ const ticketTypes: Array<{
     description: "Fale sobre oportunidades de parceria.",
   },
 ];
+
+const configIssues = checkConfiguration(process.env);
+for (const issue of configIssues) {
+  const report = `[CONFIG] ${issue.key}: ${issue.message}`;
+  if (issue.level === "error") console.error(report);
+  else console.warn(report);
+}
+if (configIssues.some(issue => issue.level === "error")) throw new Error("Configuração inválida; inicialização interrompida para proteger o servidor.");
 
 const client = new Client({
   intents: [
@@ -141,6 +153,38 @@ type PendingAnnouncement = {
 };
 
 const pendingAnnouncements = new Map<string, PendingAnnouncement>();
+const ANNOUNCEMENT_TTL_MS = 10 * 60_000;
+const MAX_PENDING_ANNOUNCEMENTS = 200;
+const announcementCleanup = setInterval(() => {
+  const cutoff = Date.now() - ANNOUNCEMENT_TTL_MS;
+  for (const [key, pending] of pendingAnnouncements) if (pending.createdAt <= cutoff) pendingAnnouncements.delete(key);
+}, 60_000);
+announcementCleanup.unref();
+
+async function readBoundedAttachment(response: Response, maxBytes: number): Promise<Buffer> {
+  const declared = Number(response.headers.get("content-length"));
+  if (maxBytes < 1 || declared > maxBytes) {
+    await response.body?.cancel().catch(() => undefined);
+    throw new Error("O arquivo ultrapassa o limite permitido.");
+  }
+  if (!response.body) throw new Error("Não foi possível ler o arquivo.");
+  const reader = response.body.getReader();
+  const chunks: Buffer[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) throw new Error("O arquivo ultrapassa o limite permitido.");
+      chunks.push(Buffer.from(value));
+    }
+    return Buffer.concat(chunks, total);
+  } catch (error) {
+    await reader.cancel().catch(() => undefined);
+    throw error;
+  } finally { reader.releaseLock(); }
+}
 
 function announcementKey(guildId: string, userId: string): string {
   return `${guildId}:${userId}`;
@@ -290,10 +334,10 @@ function ticketCloseConfirmButtons(): ActionRowBuilder<ButtonBuilder> {
   );
 }
 
-function ticketRatingButtons(guildId: string, ticketId: string): ActionRowBuilder<ButtonBuilder> {
+function ticketRatingButtons(guildId: string, ticketId: string, ownerId: string): ActionRowBuilder<ButtonBuilder> {
   return new ActionRowBuilder<ButtonBuilder>().addComponents(
     ...[1, 2, 3, 4, 5].map((rating) =>
-      new ButtonBuilder().setCustomId(`ticket_rate:${guildId}:${ticketId}:${rating}`).setLabel(`${rating} ⭐`).setStyle(ButtonStyle.Secondary),
+      new ButtonBuilder().setCustomId(`ticket_rate:${guildId}:${ticketId}:${ownerId}:${rating}`).setLabel(`${rating} ⭐`).setStyle(ButtonStyle.Secondary),
     ),
   );
 }
@@ -422,28 +466,24 @@ async function repairTicketPermissions(
   userId: string,
   staffRoleIds: string[],
 ) {
-  await channel.permissionOverwrites.edit(guild.roles.everyone.id, {
-    ViewChannel: false,
-  });
-  await channel.permissionOverwrites.edit(channel.client.user.id, ticketBotAccess);
-  await channel.permissionOverwrites.edit(userId, ticketMemberAccess);
-  await Promise.all(
-    staffRoleIds.map((roleId) =>
-      channel.permissionOverwrites.edit(roleId, {
-        ViewChannel: true,
-        SendMessages: true,
-        ReadMessageHistory: true,
-        EmbedLinks: true,
-        ManageChannels: true,
-      }),
-    ),
-  );
+  const meta = ticketMetaFromChannel(channel);
+  if (!meta || meta.ownerId !== userId) throw new Error("Titular do ticket não confirmado.");
+  const memberAllow = [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.ReadMessageHistory, PermissionFlagsBits.AttachFiles];
+  const staffAllow = [...memberAllow, PermissionFlagsBits.EmbedLinks];
+  const guestIds = [...new Set(meta.addedUserIds)].filter(id => id !== userId && id !== channel.client.user.id);
+  await channel.permissionOverwrites.set([
+    { id: guild.id, type: OverwriteType.Role, deny: [PermissionFlagsBits.ViewChannel] },
+    { id: channel.client.user.id, type: OverwriteType.Member, allow: [...staffAllow, PermissionFlagsBits.ManageChannels] },
+    { id: userId, type: OverwriteType.Member, allow: memberAllow },
+    ...staffRoleIds.map(id => ({ id, type: OverwriteType.Role, allow: staffAllow })),
+    ...guestIds.map(id => ({ id, type: OverwriteType.Member, allow: memberAllow })),
+  ], "Reparação de permissões do ticket");
 }
 
 async function ensureTicketRules(channel: TextChannel) {
-  const messages = await channel.messages.fetch({ limit: 50 }).catch(() => null);
+  const messages = await channel.messages.fetch({ limit: 50, cache: false });
   const alreadyHasRules = messages?.some((message) =>
-    message.embeds.some((embed) => embed.title === "Regras do atendimento"),
+    message.author.id === channel.client.user.id && message.embeds.some((embed) => embed.title === "Regras do atendimento"),
   );
 
   if (!alreadyHasRules) {
@@ -455,23 +495,21 @@ function ticketMetaFromChannel(channel: TextChannel): TicketMeta | null {
   return parseTicketTopic(channel.topic);
 }
 
-function isTicketStaff(guild: NonNullable<Interaction["guild"]>, userId: string): boolean {
+async function isTicketStaff(guild: NonNullable<Interaction["guild"]>, userId: string): Promise<boolean> {
   if (shield.isOwner(userId) || guild.ownerId === userId) return true;
-  const member = guild.members.cache.get(userId);
+  const member = await guild.members.fetch({ user: userId, force: true }).catch(() => null);
   if (!member) return false;
   const staff = new Set(moderationRoleIds(guild));
   return member.roles.cache.some((role) => staff.has(role.id));
 }
 
-function canManageTicketMembers(guild: NonNullable<Interaction["guild"]>, userId: string, meta: TicketMeta): boolean {
-  return isTicketStaff(guild, userId) || (process.env.TICKET_OWNER_CAN_MANAGE_MEMBERS === "true" && meta.ownerId === userId);
+async function canManageTicketMembers(guild: NonNullable<Interaction["guild"]>, userId: string, meta: TicketMeta): Promise<boolean> {
+  return (await isTicketStaff(guild, userId)) || (process.env.TICKET_OWNER_CAN_MANAGE_MEMBERS === "true" && meta.ownerId === userId);
 }
 
 function canUseAdminPanel(interaction: ChatInputCommandInteraction | ButtonInteraction): boolean {
-  if (!interaction.guild) return false;
-  if (shield.isOwner(interaction.user.id) || interaction.guild.ownerId === interaction.user.id) return true;
-  if (interaction.memberPermissions?.has(PermissionFlagsBits.ManageGuild)) return true;
-  return isTicketStaff(interaction.guild, interaction.user.id);
+  if (!interaction.guild || !shield.isTargetGuild(interaction.guild.id)) return false;
+  return shield.isOwner(interaction.user.id) || interaction.guild.ownerId === interaction.user.id || Boolean(interaction.memberPermissions?.has(PermissionFlagsBits.ManageGuild));
 }
 
 function parseUserReference(value: string): string | null {
@@ -485,22 +523,27 @@ function parseSnowflakeReference(value: string): string | null {
 }
 
 async function updateTicketTopic(channel: TextChannel, meta: TicketMeta): Promise<void> {
-  await channel.setTopic(buildTicketTopic(meta), "Gerais Tickets Final: metadados do atendimento");
+  await channel.setTopic(buildTicketTopic(meta), "Tickets: metadados do atendimento");
 }
 
-async function buildTicketTranscript(channel: TextChannel, maxMessages = 500): Promise<Buffer> {
+async function buildTicketTranscript(channel: TextChannel, maxMessages = 5_000): Promise<{ transcript: Buffer; latestId: string | null }> {
   const messages: Message[] = [];
   let before: string | undefined;
   while (messages.length < maxMessages) {
-    const page = await channel.messages.fetch({ limit: Math.min(100, maxMessages - messages.length), before }).catch(() => null);
-    if (!page?.size) break;
+    const page = await channel.messages.fetch({ limit: Math.min(100, maxMessages - messages.length), before, cache: false });
+    if (!page.size) break;
     messages.push(...page.values());
     before = page.last()?.id;
     if (page.size < 100) break;
   }
+  if (messages.length >= maxMessages && before) {
+    const older = await channel.messages.fetch({ limit: 1, before, cache: false });
+    if (older.size) throw new Error("O ticket excede o limite de exportação automática. Preserve o canal e solicite uma exportação manual.");
+  }
+  const latestId = messages[0]?.id ?? null;
   messages.sort((a, b) => a.createdTimestamp - b.createdTimestamp);
   const lines = [
-    `Gerais City RP • Transcript de Ticket`,
+    `Transcript de Ticket`,
     `Canal: #${channel.name} (${channel.id})`,
     `Servidor: ${channel.guild.name} (${channel.guild.id})`,
     `Gerado em: ${new Date().toISOString()}`,
@@ -512,23 +555,23 @@ async function buildTicketTranscript(channel: TextChannel, maxMessages = 500): P
     lines.push(`[${new Date(message.createdTimestamp).toISOString()}] ${message.author.tag} (${message.author.id}): ${content}`);
     if (attachments.length) lines.push(`  Anexos: ${attachments.join(" | ")}`);
   }
-  return Buffer.from(lines.join("\n"), "utf8");
+  return { transcript: Buffer.from(lines.join("\n"), "utf8"), latestId };
 }
 
-async function privateGeneralLogChannel(guild: NonNullable<Interaction["guild"]>): Promise<TextChannel | null> {
-  const id = process.env.GERAIS_LOG_CHANNEL_ID?.trim() || process.env.TICKET_LOG_CHANNEL_ID?.trim();
+async function privateGeneralLogChannel(guild: NonNullable<Interaction["guild"]>, specificId?: string): Promise<TextChannel | null> {
+  const id = specificId || process.env.GERAIS_LOG_CHANNEL_ID?.trim() || process.env.TICKET_LOG_CHANNEL_ID?.trim();
   if (!id) return null;
   const channel = await guild.channels.fetch(id).catch(() => null);
-  if (channel?.type !== ChannelType.GuildText) return null;
+  if (channel?.type !== ChannelType.GuildText || channel.permissionsFor(guild.roles.everyone)?.has(PermissionFlagsBits.ViewChannel) !== false) return null;
   return channel;
 }
 
 function ticketLogChannelId(type: TicketType): string {
   const channelIds: Record<TicketType, string> = {
-    bugs: "1549446571605758063",
-    suporte: "1549446560637657201",
-    denuncias: "1549446567650664459",
-    compras: "1549446564043301054",
+    bugs: process.env.TICKET_LOG_BUGS_CHANNEL_ID?.trim() || "1549446571605758063",
+    suporte: process.env.TICKET_LOG_SUPPORT_CHANNEL_ID?.trim() || "1549446560637657201",
+    denuncias: process.env.TICKET_LOG_REPORTS_CHANNEL_ID?.trim() || "1549446567650664459",
+    compras: process.env.TICKET_LOG_PURCHASES_CHANNEL_ID?.trim() || "1549446564043301054",
     parcerias: PARTNERSHIP_LOG_CHANNEL_ID,
   };
   return channelIds[type];
@@ -550,6 +593,10 @@ async function sendTicketLog(
     return false;
   }
 
+  if (log.permissionsFor(guild.roles.everyone)?.has(PermissionFlagsBits.ViewChannel) !== false) {
+    console.error(`[TICKETS] Canal de logs ${id} não possui privacidade confirmada; envio recusado.`);
+    return false;
+  }
   try {
     await log.send(options);
     console.log(`[TICKETS] Transcript da categoria ${type} enviado para #${log.name} (${log.id}).`);
@@ -560,9 +607,20 @@ async function sendTicketLog(
   }
 }
 
-async function sendGeneralLog(guild: NonNullable<Interaction["guild"]>, options: MessageCreateOptions): Promise<boolean> {
-  const log = await privateGeneralLogChannel(guild);
-  return log ? log.send(options).then(() => true).catch(() => false) : false;
+async function sendGeneralLog(guild: NonNullable<Interaction["guild"]>, options: MessageCreateOptions, specificId?: string): Promise<boolean> {
+  const log = await privateGeneralLogChannel(guild, specificId);
+  if (!log) {
+    console.warn("[LOGS] Canal geral privado indisponível:", guild.id);
+    return false;
+  }
+  return log.send({ ...options, allowedMentions: { parse: [] } }).then(() => true).catch(() => {
+    console.warn("[LOGS] Falha de entrega no canal geral:", log.id);
+    return false;
+  });
+}
+async function logUserLabel(id: string): Promise<string> {
+  const user = client.users.cache.get(id) ?? await client.users.fetch(id).catch(() => null);
+  return `${user?.tag ?? "Nome indisponível"} (\`${id}\`)`;
 }
 
 
@@ -571,72 +629,116 @@ async function sendPartnershipLog(
   options: MessageCreateOptions,
 ): Promise<boolean> {
   const channel = await guild.channels.fetch(PARTNERSHIP_LOG_CHANNEL_ID).catch(() => null);
-  if (channel?.type !== ChannelType.GuildText) return false;
+  if (channel?.type !== ChannelType.GuildText || channel.permissionsFor(guild.roles.everyone)?.has(PermissionFlagsBits.ViewChannel) !== false) return false;
   return channel.send(options).then(() => true).catch(() => false);
 }
 
+const ticketMutations = new Set<string>();
+async function withTicketMutation<T>(channelId: string, action: () => Promise<T>): Promise<T> {
+  if (ticketMutations.has(channelId)) throw new Error("Outra operação neste ticket está em andamento. Tente novamente.");
+  ticketMutations.add(channelId);
+  try { return await action(); }
+  finally { ticketMutations.delete(channelId); }
+}
+
 async function claimTicket(channel: TextChannel, userId: string): Promise<string> {
+  return withTicketMutation(channel.id, () => claimTicketUnlocked(channel, userId));
+}
+
+async function claimTicketUnlocked(channel: TextChannel, userId: string): Promise<string> {
   const meta = ticketMetaFromChannel(channel);
   if (!meta) return "Este canal não é um ticket reconhecido.";
-  if (!isTicketStaff(channel.guild, userId)) return "Apenas a equipe pode assumir tickets.";
+  if (!await isTicketStaff(channel.guild, userId)) return "Apenas a equipe pode assumir tickets.";
+  if (meta.claimedBy === userId) return "Você já assumiu este ticket.";
+  if (meta.claimedBy && !shield.isOwner(userId) && userId !== channel.guild.ownerId) return `Este ticket já está com <@${meta.claimedBy}>.`;
   meta.claimedBy = userId;
   await updateTicketTopic(channel, meta);
   void recordTicketEvent({ guildId: channel.guild.id, channelId: channel.id, ownerId: meta.ownerId, actorId: userId, action: "claim" });
   await channel.send({ embeds: [new EmbedBuilder().setColor(0x57f287).setTitle("👮 Atendimento assumido").setDescription(`<@${userId}> assumiu este ticket.`).setTimestamp()] });
-  void sendGeneralLog(channel.guild, { embeds: [new EmbedBuilder().setColor(0x57f287).setAuthor({ name: "GERAIS CITY • TICKET" }).setTitle("Ticket assumido").setDescription(`<#${channel.id}> foi assumido por <@${userId}>.`).setFooter({ text: `Canal ${channel.id}` }).setTimestamp()], allowedMentions: { parse: [] } });
+  void sendGeneralLog(channel.guild, { embeds: [new EmbedBuilder().setColor(0x57f287).setAuthor({ name: "TICKET" }).setTitle("Ticket assumido").setDescription(`${channel.name} (\`${channel.id}\`) foi assumido por ${await logUserLabel(userId)}.`).setFooter({ text: `Canal ${channel.id}` }).setTimestamp()], allowedMentions: { parse: [] } });
   return "Ticket assumido com sucesso.";
 }
 
 async function addTicketMember(channel: TextChannel, actorId: string, userId: string): Promise<string> {
+  return withTicketMutation(channel.id, () => addTicketMemberUnlocked(channel, actorId, userId));
+}
+
+async function addTicketMemberUnlocked(channel: TextChannel, actorId: string, userId: string): Promise<string> {
   const meta = ticketMetaFromChannel(channel);
   if (!meta) return "Este canal não é um ticket reconhecido.";
-  if (!canManageTicketMembers(channel.guild, actorId, meta)) return "Somente a equipe autorizada pode adicionar pessoas a este ticket.";
+  if (!await canManageTicketMembers(channel.guild, actorId, meta)) return "Somente a equipe autorizada pode adicionar pessoas a este ticket.";
   if (userId === meta.ownerId || userId === client.user?.id) return "Essa pessoa já possui acesso essencial ao ticket.";
   if (meta.addedUserIds.includes(userId)) return "Essa pessoa já foi adicionada ao ticket.";
+  if (meta.addedUserIds.length >= 20) return "Este ticket atingiu o limite de 20 convidados.";
   const member = await channel.guild.members.fetch(userId).catch(() => null);
   if (!member) return "Não encontrei essa pessoa no servidor.";
+  // Registra autorização antes de conceder acesso, para o Shield não revertê-la.
   meta.addedUserIds.push(userId);
-  await channel.permissionOverwrites.edit(userId, ticketMemberAccess, { reason: `Ticket Final: membro adicionado por ${actorId}` });
   await updateTicketTopic(channel, meta);
+  try {
+    await channel.permissionOverwrites.edit(userId, ticketMemberAccess, { reason: `Ticket Final: membro adicionado por ${actorId}` });
+  } catch (error) {
+    meta.addedUserIds = meta.addedUserIds.filter(id => id !== userId);
+    await updateTicketTopic(channel, meta).catch(rollback => console.error("[TICKETS] Falha ao desfazer autorização:", rollback));
+    throw error;
+  }
   void recordTicketEvent({ guildId: channel.guild.id, channelId: channel.id, ownerId: meta.ownerId, actorId, action: "member_add", payload: { userId } });
   await channel.send({ content: `➕ <@${userId}> foi adicionado ao atendimento por <@${actorId}>.`, allowedMentions: { users: [userId, actorId] } });
+  void sendGeneralLog(channel.guild, { embeds: [new EmbedBuilder().setColor(0x5865f2).setTitle("Convidado adicionado ao ticket").setDescription(`Canal: ${channel.name} (\`${channel.id}\`)\nConvidado: ${await logUserLabel(userId)}\nResponsável: ${await logUserLabel(actorId)}`).setTimestamp()] });
   return `<@${userId}> foi adicionado ao ticket.`;
 }
 
 async function removeTicketMember(channel: TextChannel, actorId: string, userId: string): Promise<string> {
+  return withTicketMutation(channel.id, () => removeTicketMemberUnlocked(channel, actorId, userId));
+}
+
+async function removeTicketMemberUnlocked(channel: TextChannel, actorId: string, userId: string): Promise<string> {
   const meta = ticketMetaFromChannel(channel);
   if (!meta) return "Este canal não é um ticket reconhecido.";
-  if (!canManageTicketMembers(channel.guild, actorId, meta)) return "Somente a equipe autorizada pode remover pessoas deste ticket.";
+  if (!await canManageTicketMembers(channel.guild, actorId, meta)) return "Somente a equipe autorizada pode remover pessoas deste ticket.";
   if (userId === meta.ownerId) return "O titular do ticket não pode ser removido. Feche o ticket se necessário.";
   if (!meta.addedUserIds.includes(userId)) return "Essa pessoa não está na lista de convidados deste ticket.";
   meta.addedUserIds = meta.addedUserIds.filter((id) => id !== userId);
-  await channel.permissionOverwrites.delete(userId, `Ticket Final: membro removido por ${actorId}`).catch(async () => {
-    await channel.permissionOverwrites.edit(userId, { ViewChannel: false }, { reason: `Ticket Final: membro removido por ${actorId}` });
-  });
+  await channel.permissionOverwrites.edit(userId, { ViewChannel: false, SendMessages: false }, { reason: `Ticket Final: membro removido por ${actorId}` });
   await updateTicketTopic(channel, meta);
   void recordTicketEvent({ guildId: channel.guild.id, channelId: channel.id, ownerId: meta.ownerId, actorId, action: "member_remove", payload: { userId } });
   await channel.send({ content: `➖ <@${userId}> foi removido do atendimento por <@${actorId}>.`, allowedMentions: { users: [userId, actorId] } });
+  void sendGeneralLog(channel.guild, { embeds: [new EmbedBuilder().setColor(0x5865f2).setTitle("Convidado removido do ticket").setDescription(`Canal: ${channel.name} (\`${channel.id}\`)\nConvidado: ${await logUserLabel(userId)}\nResponsável: ${await logUserLabel(actorId)}`).setTimestamp()] });
   return `<@${userId}> foi removido do ticket.`;
 }
 
 async function closeTicket(channel: TextChannel, actorId: string): Promise<void> {
+  return withTicketMutation(channel.id, () => archiveAndCloseTicket(channel, actorId));
+}
+
+async function archiveAndCloseTicket(channel: TextChannel, actorId: string): Promise<void> {
   const meta = ticketMetaFromChannel(channel);
   if (!meta) throw new Error("Este canal não é um ticket reconhecido.");
   const ticketType = meta.type;
   if (!isTicketType(ticketType)) throw new Error(`Categoria de ticket inválida: ${ticketType}`);
-  if (actorId !== meta.ownerId && !isTicketStaff(channel.guild, actorId)) throw new Error("Somente o titular ou a equipe pode fechar este ticket.");
+  if (actorId !== meta.ownerId && !await isTicketStaff(channel.guild, actorId)) throw new Error("Somente o titular ou a equipe pode fechar este ticket.");
   void recordTicketEvent({ guildId: channel.guild.id, channelId: channel.id, ownerId: meta.ownerId, actorId, action: "close_requested", payload: { claimedBy: meta.claimedBy ?? null, addedUserIds: meta.addedUserIds } });
-  const transcript = await buildTicketTranscript(channel);
-  const transcriptFile = new AttachmentBuilder(transcript, { name: `transcript-${channel.id}.txt` });
+  let archive: Awaited<ReturnType<typeof buildTicketTranscript>>;
+  try {
+    archive = await buildTicketTranscript(channel);
+  } catch (error) {
+    console.error("[TICKETS] Falha ao exportar histórico:", error);
+    throw new Error("Não foi possível exportar todo o histórico. O ticket permanece aberto.");
+  }
+  const [ownerLabel, actorLabel, attendantLabel] = await Promise.all([logUserLabel(meta.ownerId), logUserLabel(actorId), meta.claimedBy ? logUserLabel(meta.claimedBy) : Promise.resolve("Não assumido")]);
+  const transcriptFile = new AttachmentBuilder(archive.transcript, { name: `transcript-${channel.id}.txt` });
   const logged = await sendTicketLog(channel.guild, ticketType, {
     embeds: [new EmbedBuilder()
       .setColor(0xed4245)
-      .setTitle("🔒 Ticket encerrado")
+      .setTitle("📁 Histórico exportado para encerramento")
       .addFields(
         { name: "Canal", value: `${channel.name} • \`${channel.id}\``, inline: false },
-        { name: "Titular", value: `<@${meta.ownerId}>`, inline: true },
-        { name: "Fechado por", value: `<@${actorId}>`, inline: true },
-        { name: "Atendente", value: meta.claimedBy ? `<@${meta.claimedBy}>` : "Não assumido", inline: true },
+        { name: "Titular", value: ownerLabel, inline: true },
+        { name: "Fechado por", value: actorLabel, inline: true },
+        { name: "Atendente", value: attendantLabel, inline: true },
+        { name: "Abertura", value: `<t:${Math.floor(channel.createdTimestamp / 1000)}:F>`, inline: true },
+        { name: "Duração até a exportação", value: `${Math.max(0, Math.floor((Date.now() - channel.createdTimestamp) / 60000))} minuto(s)`, inline: true },
+        { name: "Convidados cadastrados", value: String(meta.addedUserIds.length), inline: true },
       )
       .setTimestamp()],
     files: [transcriptFile],
@@ -645,22 +747,29 @@ async function closeTicket(channel: TextChannel, actorId: string): Promise<void>
 
 
 
+  if (!logged) throw new Error("Não foi possível salvar o histórico em um canal privado de logs. O ticket permanece aberto.");
+
+  const latest = await channel.messages.fetch({ limit: 1, cache: false });
+  if ((latest.first()?.id ?? null) !== archive.latestId) throw new Error("Novas mensagens chegaram durante a exportação. O ticket permanece aberto; confirme novamente.");
+  await channel.delete(`Ticket Final encerrado por ${actorId}`);
+  void recordTicketEvent({ guildId: channel.guild.id, channelId: channel.id, ownerId: meta.ownerId, actorId, action: "closed" });
+  void sendGeneralLog(channel.guild, { embeds: [new EmbedBuilder().setColor(0x57f287).setTitle("Ticket encerrado e histórico salvo").setDescription(`Canal: ${channel.name} (\`${channel.id}\`)\nTitular: ${ownerLabel}\nResponsável: ${actorLabel}\nAtendente: ${attendantLabel}`).setTimestamp()] });
   const ticketOwner = await client.users.fetch(meta.ownerId).catch(() => null);
   if (ticketOwner) {
     await ticketOwner.send({
       embeds: [new EmbedBuilder()
         .setColor(0xed4245)
         .setTitle("🔒 Ticket encerrado")
-        .setDescription(`Seu ticket no Gerais City RP foi encerrado por <@${actorId}>.`)
+        .setDescription(`Seu ticket no servidor foi encerrado por <@${actorId}>.`)
         .setTimestamp()],
-      allowedMentions: { users: [actorId] },
+      components: [ticketRatingButtons(channel.guild.id, channel.id, meta.ownerId)],
+      allowedMentions: { parse: [] },
     }).catch((error) => {
       console.error(`[TICKETS] Não consegui enviar a confirmação de fechamento por DM para ${meta.ownerId}:`, error);
     });
   }
 
-  await channel.send({ embeds: [new EmbedBuilder().setColor(0xed4245).setTitle("🔒 Atendimento encerrado").setDescription(`Fechado por <@${actorId}>. ${logged ? "O transcript foi salvo no canal de logs da categoria." : "Não consegui entregar o transcript ao canal de logs desta categoria; confira o ID e as permissões do canal."}\nEste canal será removido em alguns segundos.`)] }).catch(() => undefined);
-  setTimeout(() => { void channel.delete(`Ticket Final encerrado por ${actorId}`).catch(() => undefined); }, 3000).unref();
+
 }
 
 function memberModal(action: "add" | "remove"): ModalBuilder {
@@ -699,19 +808,16 @@ async function createTicket(
   }
 
   const staffRoleIds = moderationRoleIds(interaction.guild);
-  const existing = existingTicket(interaction.guild.id, interaction.user.id, type);
+  let existing = existingTicket(interaction.guild.id, interaction.user.id, type);
+  if (!existing) {
+    await interaction.guild.channels.fetch();
+    existing = existingTicket(interaction.guild.id, interaction.user.id, type);
+  }
   if (existing) {
-    await repairTicketPermissions(
-      existing as TextChannel,
-      interaction.guild,
-      interaction.user.id,
-      staffRoleIds,
-    );
-    await ensureTicketRules(existing as TextChannel);
-    const previousMeta = ticketMetaFromChannel(existing as TextChannel);
-    if (previousMeta) {
-      await Promise.all(previousMeta.addedUserIds.map((id) => (existing as TextChannel).permissionOverwrites.edit(id, ticketMemberAccess).catch(() => undefined)));
-    }
+    await withTicketMutation(existing.id, async () => {
+      await repairTicketPermissions(existing as TextChannel, interaction.guild!, interaction.user.id, staffRoleIds);
+      await ensureTicketRules(existing as TextChannel);
+    });
     await respond(interaction, {
       content: `Você já possui um ticket aberto: <#${existing.id}>.`,
       ephemeral: true,
@@ -778,7 +884,7 @@ async function createTicket(
         PermissionFlagsBits.SendMessages,
         PermissionFlagsBits.ReadMessageHistory,
         PermissionFlagsBits.EmbedLinks,
-        PermissionFlagsBits.ManageChannels,
+        PermissionFlagsBits.AttachFiles,
       ],
     });
   }
@@ -795,10 +901,10 @@ async function createTicket(
   void sendGeneralLog(interaction.guild, {
     embeds: [new EmbedBuilder()
       .setColor(type === "compras" ? 0x57f287 : 0x5865f2)
-      .setAuthor({ name: "GERAIS CITY • TICKET" })
+      .setAuthor({ name: "TICKET" })
       .setTitle("Ticket aberto")
       .addFields(
-        { name: "Usuário", value: `<@${interaction.user.id}>`, inline: true },
+        { name: "Usuário", value: `${interaction.user.tag} (\`${interaction.user.id}\`)`, inline: true },
         { name: "Categoria", value: type, inline: true },
         { name: "Canal", value: `<#${channel.id}>`, inline: true },
       )
@@ -810,10 +916,10 @@ async function createTicket(
     void sendPartnershipLog(interaction.guild, {
       embeds: [new EmbedBuilder()
         .setColor(0x5865f2)
-        .setAuthor({ name: "GERAIS CITY • PARCERIAS" })
+        .setAuthor({ name: "PARCERIAS" })
         .setTitle("🤝 Nova solicitação de parceria")
         .addFields(
-          { name: "Solicitante", value: "<@" + interaction.user.id + ">", inline: true },
+          { name: "Solicitante", value: `${interaction.user.tag} (\`${interaction.user.id}\`)`, inline: true },
           { name: "Atendimento", value: "<#" + channel.id + ">", inline: true },
         )
         .setTimestamp()],
@@ -846,6 +952,7 @@ async function createTicket(
     ].join(" "),
     embeds: [welcomeEmbed, buildRulesEmbed()],
     components: [ticketActionButtons()],
+    allowedMentions: { users: [interaction.user.id], roles: staffRoleIds },
   });
 
   if (type === "denuncias") {
@@ -881,7 +988,7 @@ async function toggleRole(
   }
 
   const member = await interaction.guild.members.fetch(interaction.user.id);
-  const role = await interaction.guild.roles.fetch(roleId);
+  const role = await interaction.guild.roles.fetch(roleId, { force: true });
 
   if (!role) {
     await respond(interaction, {
@@ -917,7 +1024,7 @@ async function toggleRole(
         .setColor(0xfee75c)
         .setTitle("✨ Cargo atualizado")
         .setDescription(`O cargo ${role} foi **removido** do seu perfil com sucesso.`)
-        .setFooter({ text: "Gerais City RP • Cargos automáticos" })],
+        .setFooter({ text: "Cargos automáticos" })],
     });
   } else {
     await member.roles.add(role);
@@ -927,7 +1034,7 @@ async function toggleRole(
         .setColor(0x57f287)
         .setTitle("✅ Cargo adicionado!")
         .setDescription(`O cargo ${role} foi adicionado ao seu perfil com sucesso.`)
-        .setFooter({ text: "Gerais City RP • Cargos automáticos" })],
+        .setFooter({ text: "Cargos automáticos" })],
     });
   }
 }
@@ -952,12 +1059,25 @@ function roleIdsFromPanelMessage(message: Message): string[] {
 }
 
 async function handleInteraction(interaction: Interaction) {
+  if (interaction.guildId && (!shield.isTargetGuild(interaction.guildId) || (config.guildId && interaction.guildId !== config.guildId))) {
+    if (interaction.isRepliable()) await interaction.reply({ content: "Este recurso está indisponível neste servidor.", ephemeral: true });
+    return;
+  }
   if (interaction.isChatInputCommand()) {
+    if (config.guildId && interaction.guildId !== config.guildId) {
+      await interaction.reply({ content: "Este comando está indisponível neste servidor.", ephemeral: true });
+      return;
+    }
+    const required = Object.hasOwn(commandPermissions, interaction.commandName) ? commandPermissions[interaction.commandName] : undefined;
+    if (!interaction.guild || (required !== undefined && !interaction.memberPermissions?.has(required))) {
+      await interaction.reply({ content: "Você não possui a permissão necessária para este comando.", ephemeral: true });
+      return;
+    }
     // Nunca usar permissões do Discord como substituto para a conferência do ID.
     if (shield.shouldRestrictCommand(interaction.commandName) && !shield.isOwner(interaction.user.id)) {
       await interaction.reply({
         content: securityEnvironment.ownerId
-          ? "⛔ Este comando é exclusivo do proprietário do Gerais City RP."
+          ? "⛔ Este comando é exclusivo do proprietário do servidor."
           : "Comandos administrativos bloqueados: configure SECURITY_OWNER_ID nos Secrets do Replit.",
         ephemeral: true,
       });
@@ -976,6 +1096,10 @@ async function handleInteraction(interaction: Interaction) {
       if (!(await ensureChannelAccess(interaction, targetChannel, true))) return;
 
       const key = announcementKey(interaction.guild.id, interaction.user.id);
+      if (!pendingAnnouncements.has(key) && pendingAnnouncements.size >= MAX_PENDING_ANNOUNCEMENTS) {
+        await interaction.reply({ content: "Há muitos anúncios em preparação. Tente novamente em instantes.", ephemeral: true });
+        return;
+      }
       pendingAnnouncements.set(key, {
         guildId: interaction.guild.id,
         channelId: targetChannel.id,
@@ -985,10 +1109,6 @@ async function handleInteraction(interaction: Interaction) {
         roleId: interaction.options.getRole("mencao")?.id ?? null,
         createdAt: Date.now(),
       });
-      setTimeout(() => {
-        const current = pendingAnnouncements.get(key);
-        if (current && Date.now() - current.createdAt >= 10 * 60_000) pendingAnnouncements.delete(key);
-      }, 10 * 60_000).unref();
 
       await interaction.showModal(announcementMediaModal());
       return;
@@ -1039,7 +1159,7 @@ async function handleInteraction(interaction: Interaction) {
           console.log(`[TICKET-DEBUG] Baixando anexo ${image.name} (${image.size} bytes).`);
           const response = await fetch(image.url, { signal: AbortSignal.timeout(12_000) });
           if (!response.ok) throw new Error(`Não foi possível obter ${image.name}.`);
-          const bytes = Buffer.from(await response.arrayBuffer());
+          const bytes = await readBoundedAttachment(response, MAX_ANNOUNCEMENT_IMAGE_BYTES);
           if (bytes.byteLength > MAX_ANNOUNCEMENT_IMAGE_BYTES) throw new Error(`${image.name} ultrapassou 8 MB.`);
           const baseName = announcementImageName(image.name, false);
           const name = image.id === panelThumbnail?.id ? `thumb_${baseName}` : `banner_${baseName}`;
@@ -1100,7 +1220,7 @@ async function handleInteraction(interaction: Interaction) {
 
       const uniqueRoleIds = [...new Set(roleIds)];
       const roles = (
-        await Promise.all(uniqueRoleIds.map((roleId) => interaction.guild!.roles.fetch(roleId)))
+        await Promise.all(uniqueRoleIds.map((roleId) => interaction.guild!.roles.fetch(roleId, { force: true })))
       ).filter((role): role is NonNullable<typeof role> => Boolean(role));
 
       if (roles.length !== uniqueRoleIds.length) {
@@ -1128,14 +1248,14 @@ async function handleInteraction(interaction: Interaction) {
 
       const panelEmbed = new EmbedBuilder()
         .setColor(0x5865f2)
-        .setAuthor({ name: "GERAIS CITY RP  •  CARGOS" })
+        .setAuthor({ name: "CARGOS" })
         .setTitle("🎭 Escolha seus cargos")
         .setDescription(
           "Personalize seu perfil escolhendo os cargos abaixo.\n\n" +
           "Clique em um botão para **adicionar** o cargo. Se clicar novamente, ele será **removido** automaticamente.\n\n" +
           "**Cargos disponíveis**\n" + roles.map((role) => `✨ ${role}`).join("\n"),
         )
-        .setFooter({ text: "Gerais City RP • Seus cargos, suas escolhas" })
+        .setFooter({ text: "Seus cargos, suas escolhas" })
         .setTimestamp();
 
       const components = rolePanelButtons(
@@ -1199,7 +1319,7 @@ async function handleInteraction(interaction: Interaction) {
     const legacyCommandMessage =
       interaction.commandName === "painel-tickets"
         ? "Este comando antigo foi substituído. Use **/painel ticket** para publicar o painel de atendimento."
-        : "Este comando não está mais disponível. Confira os comandos atuais do Gerais City RP.";
+        : "Este comando não está mais disponível. Confira os comandos atuais do servidor.";
     await respond(interaction, {
       content: legacyCommandMessage,
       ephemeral: true,
@@ -1215,10 +1335,14 @@ async function handleInteraction(interaction: Interaction) {
         return;
       }
 
+      if (!interaction.memberPermissions?.has(PermissionFlagsBits.ManageMessages) || (shield.shouldRestrictCommand("anunciar") && !shield.isOwner(interaction.user.id))) {
+        await interaction.editReply("Sua autorização para publicar anúncios não está mais ativa.");
+        return;
+      }
       const key = announcementKey(interaction.guild.id, interaction.user.id);
       const pending = pendingAnnouncements.get(key);
       pendingAnnouncements.delete(key);
-      if (!pending || Date.now() - pending.createdAt > 10 * 60_000) {
+      if (!pending || Date.now() - pending.createdAt > ANNOUNCEMENT_TTL_MS) {
         await interaction.editReply("Este anúncio expirou. Execute `/anunciar` novamente.");
         return;
       }
@@ -1244,14 +1368,19 @@ async function handleInteraction(interaction: Interaction) {
         return;
       }
 
+      if (media.reduce((total, file) => total + file.size, 0) > MAX_ANNOUNCEMENT_TOTAL_BYTES) {
+        await interaction.editReply(`As mídias juntas podem ter até ${MAX_ANNOUNCEMENT_TOTAL_BYTES / 1024 / 1024} MB por anúncio.`);
+        return;
+      }
+      let totalDownloaded = 0;
       const uploads: AttachmentBuilder[] = [];
       const uploadedNames: string[] = [];
       try {
         for (const [index, file] of media.entries()) {
           const response = await fetch(file.url, { signal: AbortSignal.timeout(20_000) });
           if (!response.ok) throw new Error(`Não foi possível obter ${file.name} (${response.status}).`);
-          const bytes = Buffer.from(await response.arrayBuffer());
-          if (bytes.byteLength > MAX_ANNOUNCEMENT_MEDIA_BYTES) throw new Error(`${file.name} ultrapassou 20 MB.`);
+          const bytes = await readBoundedAttachment(response, Math.min(MAX_ANNOUNCEMENT_MEDIA_BYTES, MAX_ANNOUNCEMENT_TOTAL_BYTES - totalDownloaded));
+          totalDownloaded += bytes.byteLength;
           const safeName = `${index + 1}_${announcementMediaName(file.name)}`;
           uploads.push(new AttachmentBuilder(bytes, { name: safeName }));
           uploadedNames.push(safeName);
@@ -1277,7 +1406,7 @@ async function handleInteraction(interaction: Interaction) {
       }
 
       container.addTextDisplayComponents(
-        new TextDisplayBuilder().setContent("-# Gerais City RP • Comunicado oficial"),
+        new TextDisplayBuilder().setContent("-# Comunicado oficial"),
       );
 
       await targetChannel.send({
@@ -1405,7 +1534,7 @@ async function handleInteraction(interaction: Interaction) {
 
   if (interaction.customId === "ticket_start") {
     await interaction.reply({
-      content: "**🎫 Central de Atendimento**\nSelecione no menu abaixo o assunto que corresponde à sua solicitação. A equipe do Gerais City RP atenderá você assim que possível.",
+      content: "**🎫 Central de Atendimento**\nSelecione no menu abaixo o assunto que corresponde à sua solicitação. A equipe do servidor atenderá você assim que possível.",
       components: [ticketCategorySelect()],
       ephemeral: true,
     });
@@ -1418,7 +1547,7 @@ async function handleInteraction(interaction: Interaction) {
       return;
     }
     if (!shield.isOwner(interaction.user.id)) {
-      await interaction.reply({ content: "⛔ Os controles do Gerais Shield são exclusivos do proprietário configurado em SECURITY_OWNER_ID.", ephemeral: true });
+      await interaction.reply({ content: "⛔ Os controles do Shield são exclusivos do proprietário configurado em SECURITY_OWNER_ID.", ephemeral: true });
       return;
     }
 
@@ -1482,14 +1611,15 @@ async function handleInteraction(interaction: Interaction) {
       return;
     }
 
-    const result = await shield.panelAction(interaction.guild, interaction.user.id, action);
     const stateChanging = new Set(["toggle", "mode", "safe", "snapshot_create", "release", "test", "verification_disable"]);
     if (stateChanging.has(action)) {
+      await interaction.deferUpdate();
+      const result = await shield.panelAction(interaction.guild, interaction.user.id, action);
       const onConfigPage = ["bot_list", "team_list", "verification_status", "verification_disable"].includes(action);
       if (onConfigPage) {
-        await interaction.update(buildAdminSecurityConfigPanel(interaction.guild, shield.panelState()));
+        await interaction.editReply(buildAdminSecurityConfigPanel(interaction.guild, shield.panelState()));
       } else {
-        await interaction.update(await buildAdminPanel(client, interaction.guild, "security", shield.panelState()));
+        await interaction.editReply(await buildAdminPanel(client, interaction.guild, "security", shield.panelState()));
       }
       if (result.content || result.embeds?.length) {
         await interaction.followUp({ content: result.content, embeds: result.embeds, ephemeral: true });
@@ -1497,7 +1627,9 @@ async function handleInteraction(interaction: Interaction) {
       return;
     }
 
-    await interaction.reply({ content: result.content, embeds: result.embeds, ephemeral: true });
+    await interaction.deferReply({ ephemeral: true });
+    const result = await shield.panelAction(interaction.guild, interaction.user.id, action);
+    await interaction.editReply({ content: result.content, embeds: result.embeds });
     return;
   }
 
@@ -1523,7 +1655,7 @@ async function handleInteraction(interaction: Interaction) {
       return;
     }
     const meta = ticketMetaFromChannel(channel);
-    if (!meta || !canManageTicketMembers(channel.guild, interaction.user.id, meta)) {
+    if (!meta || !await canManageTicketMembers(channel.guild, interaction.user.id, meta)) {
       await interaction.reply({ content: "Somente a equipe autorizada pode gerenciar pessoas deste ticket.", ephemeral: true });
       return;
     }
@@ -1532,20 +1664,30 @@ async function handleInteraction(interaction: Interaction) {
   }
 
   if (interaction.customId.startsWith("ticket_rate:")) {
-    const [, guildId, ticketId, rating] = interaction.customId.split(":");
+    const [, guildId, ticketId, ownerId, rating] = interaction.customId.split(":");
     const guild = guildId ? client.guilds.cache.get(guildId) : null;
-    if (guild && ticketId && rating) {
-      const numericRating = Number(rating);
-      if (Number.isInteger(numericRating) && numericRating >= 1 && numericRating <= 5) {
-        void recordTicketRating({ guildId: guild.id, ticketId, userId: interaction.user.id, rating: numericRating });
-      }
-      await sendGeneralLog(guild, {
-        embeds: [new EmbedBuilder().setColor(0xfee75c).setTitle("⭐ Avaliação de atendimento").setDescription(`<@${interaction.user.id}> avaliou o ticket \`${ticketId}\` com **${rating}/5**.`).setTimestamp()],
-        allowedMentions: { parse: [] },
-      });
+    const numericRating = Number(rating);
+    if (!guild || !shield.isTargetGuild(guild.id) || !/^\d{15,22}$/.test(ticketId ?? "") ||
+        ownerId !== interaction.user.id || interaction.guildId || interaction.message.author.id !== client.user?.id ||
+        !Number.isInteger(numericRating) || numericRating < 1 || numericRating > 5) {
+      await interaction.reply({ content: "Esta avaliação não é válida ou não pertence a você." });
+      return;
     }
-    await interaction.reply({ content: "Obrigado pela avaliação! ❤️", ephemeral: true }).catch(async () => {
-      await interaction.reply({ content: "Obrigado pela avaliação! ❤️" }).catch(() => undefined);
+    await interaction.deferUpdate();
+    await withTicketMutation(ticketId, async () => {
+      const current = await interaction.message.fetch(true);
+      if (!current.components.length) return;
+      const saved = await recordTicketRating({ guildId: guild.id, ticketId, userId: interaction.user.id, rating: numericRating });
+      if (!saved) {
+        await interaction.followUp({ content: "Não foi possível salvar sua avaliação. Tente novamente mais tarde." });
+        return;
+      }
+      await interaction.editReply({ components: [] });
+      await sendGeneralLog(guild, {
+        embeds: [new EmbedBuilder().setColor(0xfee75c).setTitle("⭐ Avaliação de atendimento").setDescription(`${interaction.user.tag} (\`${interaction.user.id}\`) avaliou o ticket \`${ticketId}\` com **${numericRating}/5**.`).setTimestamp()],
+        allowedMentions: { parse: [] },
+      }, process.env.AUDIT_RATINGS_CHANNEL_ID?.trim());
+      await interaction.followUp({ content: "Obrigado pela avaliação! ❤️" });
     });
     return;
   }
@@ -1583,7 +1725,7 @@ async function handleInteraction(interaction: Interaction) {
       return;
     }
     const meta = ticketMetaFromChannel(channel);
-    if (!meta || (interaction.user.id !== meta.ownerId && !isTicketStaff(channel.guild, interaction.user.id))) {
+    if (!meta || (interaction.user.id !== meta.ownerId && !await isTicketStaff(channel.guild, interaction.user.id))) {
       await interaction.editReply("Somente o titular ou a equipe pode fechar este ticket.");
       return;
     }
@@ -1605,6 +1747,7 @@ async function handleInteraction(interaction: Interaction) {
     try {
       await interaction.editReply("Fechando o ticket e gerando o transcript...");
       await closeTicket(channel, interaction.user.id);
+      await interaction.editReply("Ticket encerrado e histórico salvo com sucesso.").catch(() => undefined);
     } catch (error) {
       await interaction.editReply(error instanceof Error ? error.message : "Não foi possível fechar o ticket.");
     }
@@ -1614,7 +1757,8 @@ async function handleInteraction(interaction: Interaction) {
   if (interaction.customId.startsWith("role_toggle:")) {
     const parts = interaction.customId.split(":");
     const roleId = parts.length === 2 ? parts[1] : parts[2];
-    if (roleId) await toggleRole(interaction, roleId);
+    if (roleId && interaction.message.author.id === client.user?.id && roleIdsFromPanelMessage(interaction.message).includes(roleId)) await toggleRole(interaction, roleId);
+    else await interaction.editReply("Este painel de cargos não é válido.");
     return;
   }
 
@@ -1632,18 +1776,50 @@ async function handleInteraction(interaction: Interaction) {
 client.once(Events.ClientReady, async (readyClient) => {
   try {
     await shield.initialize();
+    for (const guild of readyClient.guilds.cache.values()) {
+      if (shield.isTargetGuild(guild.id)) void shield.systemLog(guild, "Bot inicializado", `Bot: ${readyClient.user.tag} (\`${readyClient.user.id}\`)\nConexão Discord pronta.`, false).catch(error => console.error("[AUDITORIA] Inicialização:", error));
+    }
     const rest = new REST({ version: "10" }).setToken(config.token);
     const applicationId = readyClient.user.id;
-    const configuredGuildId = config.guildId;
-    const guildIds = configuredGuildId && readyClient.guilds.cache.has(configuredGuildId)
-      ? [configuredGuildId]
-      : [...readyClient.guilds.cache.keys()];
-
+    const configuredGuildId = config.guildId || securityEnvironment.guildId;
+    if (config.guildId && securityEnvironment.guildId && config.guildId !== securityEnvironment.guildId) {
+      console.error("[COMANDOS] DISCORD_GUILD_ID e SECURITY_GUILD_ID divergentes; sincronização cancelada.");
+      return;
+    }
     if (configuredGuildId && !readyClient.guilds.cache.has(configuredGuildId)) {
-      console.warn(
-        `[COMANDOS] DISCORD_GUILD_ID (${configuredGuildId}) não corresponde a um servidor conectado. ` +
-        `Usando os servidores em que o bot está conectado: ${guildIds.join(", ") || "nenhum"}.`,
-      );
+      console.error(`[COMANDOS] DISCORD_GUILD_ID (${configuredGuildId}) inválido ou indisponível; sincronização cancelada.`);
+      return;
+    }
+    const guildIds = configuredGuildId ? [configuredGuildId] : [...readyClient.guilds.cache.keys()].filter(id => shield.isTargetGuild(id));
+    if (guildIds.length !== 1) {
+      console.error("[COMANDOS] Defina um único servidor autorizado; sincronização cancelada.");
+      return;
+    }
+
+    const deploymentGuild = readyClient.guilds.cache.get(guildIds[0]);
+    if (deploymentGuild) {
+      const destinations: LogDestination[] = [
+        { name: "Logs gerais", id: process.env.GERAIS_LOG_CHANNEL_ID?.trim() || process.env.TICKET_LOG_CHANNEL_ID?.trim() || "" },
+        { name: "Segurança", id: shield.panelState().logChannelId || "" },
+        ...ticketTypes.map(type => ({ name: "Histórico de " + type.id, id: ticketLogChannelId(type.id), transcript: true })),
+        ...["CHANNELS", "ROLES", "MODERATION", "MEMBERS", "SYSTEM", "SECURITY", "RATINGS"].flatMap(category => {
+          const id = process.env[`AUDIT_${category}_CHANNEL_ID`]?.trim();
+          return id ? [{ name: "Auditoria " + category, id }] : [];
+        }),
+      ];
+      const citizenIds = (process.env.CITIZEN_ROLE_IDS ?? "").split(",").map(id => id.trim()).filter(Boolean);
+      try {
+        const issues = await inspectGuildConfiguration(deploymentGuild, destinations,
+          [...new Set([...config.moderationRoleIds, ...moderationRoleIds(deploymentGuild)])], config.ticketCategoryId, citizenIds);
+        for (const issue of issues) {
+          if (issue.level === "error") console.error("[PRÉ-VALIDAÇÃO]", issue.message);
+          else console.warn("[PRÉ-VALIDAÇÃO]", issue.message);
+        }
+        if (!issues.length) console.log("[PRÉ-VALIDAÇÃO] Canais e permissões inspecionados sem inconsistências detectadas.");
+        if (!citizenIds.length) console.warn("[PRÉ-VALIDAÇÃO] CITIZEN_ROLE_IDS ausente; visibilidade específica do cargo Cidadão não verificada.");
+      } catch {
+        console.warn("[PRÉ-VALIDAÇÃO] Não foi possível concluir a inspeção de canais e cargos.");
+      }
     }
 
     const result = await syncBotCommands({
@@ -1653,7 +1829,10 @@ client.once(Events.ClientReady, async (readyClient) => {
       api: {
         replaceGuild: async (guildId, commands) => {
           await rest.put(Routes.applicationGuildCommands(applicationId, guildId), {
-            body: commands,
+            body: commands.map(command => {
+              const { contexts: _contexts, ...guildCommand } = command as typeof command & { contexts?: number[] };
+              return guildCommand;
+            }),
           });
         },
         replaceGlobal: async (commands) => {
@@ -1690,77 +1869,81 @@ client.once(Events.ClientReady, async (readyClient) => {
 // A proteção passiva é independente dos slash commands e continua ativa 24h
 // enquanto o cliente Discord estiver conectado.
 client.on(Events.GuildMemberAdd, (member) => {
-  void shield.memberJoin(member).catch((error) => console.error("Gerais Shield Final/entrada:", error));
+  void shield.memberJoin(member).catch((error) => console.error("Shield/entrada:", error));
 });
 client.on(Events.GuildMemberRemove, (member) => {
-  void shield.memberRemove(member).catch((error) => console.error("Gerais Shield Final/saída-kick:", error));
+  void shield.memberRemove(member).catch((error) => console.error("Shield/saída-kick:", error));
 });
 client.on(Events.MessageCreate, (message) => {
-  void shield.message(message).catch((error) => console.error("Gerais Shield Final/mensagem:", error));
+  void shield.message(message).catch((error) => console.error("Shield/mensagem:", error));
 });
 client.on(Events.ChannelUpdate, (before, after) => {
   if (before.isDMBased() || after.isDMBased()) return;
-  void shield.channelUpdate(before, after).catch((error) => console.error("Gerais Shield Final/canal:", error));
+  void shield.channelUpdate(before, after).catch((error) => console.error("Shield/canal:", error));
 });
 client.on(Events.ChannelCreate, (channel) => {
   if (channel.isDMBased()) return;
-  void shield.creationAction(channel.guild, AuditLogEvent.ChannelCreate, channel.id, "criação de canal", async () => channel.delete("Gerais Shield Final: criação em massa / anti-cópia"))
-    .catch((error) => console.error("Gerais Shield Final/criação de canal:", error));
+  void shield.creationAction(channel.guild, AuditLogEvent.ChannelCreate, channel.id, "criação de canal", async () => channel.delete("Shield: criação em massa / anti-cópia"), channel.name)
+    .catch((error) => console.error("Shield/criação de canal:", error));
 });
 client.on(Events.ChannelDelete, (channel) => {
   if (channel.isDMBased()) return;
-  void shield.destructiveAction(channel.guild, AuditLogEvent.ChannelDelete, channel.id, "exclusão de canal")
-    .catch((error) => console.error("Gerais Shield Final/exclusão de canal:", error));
+  shield.forgetChannel(channel.id);
+  void shield.destructiveAction(channel.guild, AuditLogEvent.ChannelDelete, channel.id, "exclusão de canal", channel.name)
+    .catch((error) => console.error("Shield/exclusão de canal:", error));
 });
 client.on(Events.GuildRoleCreate, (role) => {
-  void shield.creationAction(role.guild, AuditLogEvent.RoleCreate, role.id, "criação de cargo", async () => role.delete("Gerais Shield Final: criação em massa / anti-cópia"))
-    .catch((error) => console.error("Gerais Shield Final/criação de cargo:", error));
+  void shield.creationAction(role.guild, AuditLogEvent.RoleCreate, role.id, "criação de cargo", async () => role.delete("Shield: criação em massa / anti-cópia"), role.name)
+    .catch((error) => console.error("Shield/criação de cargo:", error));
 });
 client.on(Events.GuildRoleDelete, (role) => {
-  void shield.destructiveAction(role.guild, AuditLogEvent.RoleDelete, role.id, "exclusão de cargo")
-    .catch((error) => console.error("Gerais Shield Final/exclusão de cargo:", error));
+  void shield.destructiveAction(role.guild, AuditLogEvent.RoleDelete, role.id, "exclusão de cargo", role.name)
+    .catch((error) => console.error("Shield/exclusão de cargo:", error));
+});
+client.on(Events.GuildBanRemove, (ban) => {
+  void shield.banRemoved(ban.guild, ban.user.id, ban.user.tag).catch(error => console.error("[AUDITORIA] Desbanimento:", error));
 });
 client.on(Events.GuildBanAdd, (ban) => {
-  void shield.destructiveAction(ban.guild, AuditLogEvent.MemberBanAdd, ban.user.id, "banimento")
-    .catch((error) => console.error("Gerais Shield Final/banimento:", error));
+  void shield.destructiveAction(ban.guild, AuditLogEvent.MemberBanAdd, ban.user.id, "banimento", ban.user.tag)
+    .catch((error) => console.error("Shield/banimento:", error));
 });
 client.on(Events.GuildMemberUpdate, (before, after) => {
-  void shield.memberUpdate(before, after).catch((error) => console.error("Gerais Shield Final/permissão de membro:", error));
+  void shield.memberUpdate(before, after).catch((error) => console.error("Shield/permissão de membro:", error));
 });
 client.on(Events.InviteCreate, (invite) => {
-  void shield.inviteCreate(invite).catch((error) => console.error("Gerais Shield Final/convite:", error));
+  void shield.inviteCreate(invite).catch((error) => console.error("Shield/convite:", error));
 });
 client.on(Events.GuildRoleUpdate, (before, after) => {
-  void shield.roleUpdate(before, after).catch((error) => console.error("Gerais Shield Final/cargo:", error));
+  void shield.roleUpdate(before, after).catch((error) => console.error("Shield/cargo:", error));
 });
 client.on(Events.GuildUpdate, (before, after) => {
-  void shield.guildUpdate(before, after).catch((error) => console.error("Gerais Shield Final/servidor:", error));
+  void shield.guildUpdate(before, after).catch((error) => console.error("Shield/servidor:", error));
 });
 client.on(Events.WebhooksUpdate, (channel) => {
   if (channel.type === ChannelType.GuildText) {
-    void shield.webhookUpdate(channel).catch((error) => console.error("Gerais Shield Final/webhook:", error));
+    void shield.webhookUpdate(channel).catch((error) => console.error("Shield/webhook:", error));
   }
 });
 client.on(Events.GuildEmojiCreate, (emoji) => {
-  void shield.creationAction(emoji.guild, AuditLogEvent.EmojiCreate, emoji.id, "criação de emoji", async () => emoji.delete("Gerais Shield Final: criação em massa / anti-cópia"))
-    .catch((error) => console.error("Gerais Shield Final/criação de emoji:", error));
+  void shield.creationAction(emoji.guild, AuditLogEvent.EmojiCreate, emoji.id, "criação de emoji", async () => emoji.delete("Shield: criação em massa / anti-cópia"), emoji.name)
+    .catch((error) => console.error("Shield/criação de emoji:", error));
 });
 client.on(Events.GuildEmojiDelete, (emoji) => {
-  void shield.destructiveAction(emoji.guild, AuditLogEvent.EmojiDelete, emoji.id, "exclusão de emoji")
-    .catch((error) => console.error("Gerais Shield Final/exclusão de emoji:", error));
+  void shield.destructiveAction(emoji.guild, AuditLogEvent.EmojiDelete, emoji.id, "exclusão de emoji", emoji.name)
+    .catch((error) => console.error("Shield/exclusão de emoji:", error));
 });
 client.on(Events.GuildStickerCreate, (sticker) => {
   if (!sticker.guild) return;
-  void shield.creationAction(sticker.guild, AuditLogEvent.StickerCreate, sticker.id, "criação de sticker", async () => sticker.delete("Gerais Shield Final: criação em massa / anti-cópia"))
-    .catch((error) => console.error("Gerais Shield Final/criação de sticker:", error));
+  void shield.creationAction(sticker.guild, AuditLogEvent.StickerCreate, sticker.id, "criação de sticker", async () => sticker.delete("Shield: criação em massa / anti-cópia"), sticker.name)
+    .catch((error) => console.error("Shield/criação de sticker:", error));
 });
 client.on(Events.GuildStickerDelete, (sticker) => {
   if (!sticker.guild) return;
-  void shield.destructiveAction(sticker.guild, AuditLogEvent.StickerDelete, sticker.id, "exclusão de sticker")
-    .catch((error) => console.error("Gerais Shield Final/exclusão de sticker:", error));
+  void shield.destructiveAction(sticker.guild, AuditLogEvent.StickerDelete, sticker.id, "exclusão de sticker", sticker.name)
+    .catch((error) => console.error("Shield/exclusão de sticker:", error));
 });
 client.on(Events.GuildIntegrationsUpdate, (guild) => {
-  void shield.integrationsUpdate(guild).catch((error) => console.error("Gerais Shield Final/integração:", error));
+  void shield.integrationsUpdate(guild).catch((error) => console.error("Shield/integração:", error));
 });
 
 client.on(Events.InteractionCreate, async (interaction) => {
@@ -1811,6 +1994,12 @@ client.on("shardDisconnect", (event, id) => {
   );
 });
 
+client.on("shardResume", (id, replayedEvents) => {
+  for (const guild of client.guilds.cache.values()) {
+    if (guild.shardId === id && shield.isTargetGuild(guild.id)) void shield.systemLog(guild, "Conexão Discord retomada", `Shard: ${id}\nEventos reproduzidos: ${replayedEvents}`).catch(error => console.error("[AUDITORIA] Reconexão:", error));
+  }
+});
+
 client.on("shardError", (error, id) => {
   console.error(`[DISCORD] ❌ Erro no shard ${id}:`, error);
 });
@@ -1839,22 +2028,24 @@ registerVerificationOAuthRoutes(
 );
 
 registerRobloxBridgeRoutes(app, client);
+startPersistenceRecovery();
 
 async function respondHealth(
   _req: express.Request,
   res: express.Response
 ) {
   const connected = client.isReady();
-  const storage = await persistenceMode();
+  const storage = cachedPersistenceMode();
 
   res.status(connected ? 200 : 503).json({
-    service: "Gerais City RP Bot",
+    service: "Bot do servidor",
     version: "FINAL-1.3",
     status: connected ? "online" : "discord_disconnected",
     connected,
     uptimeSeconds: Math.floor((Date.now() - startedAt) / 1000),
     discordPingMs: connected ? client.ws.ping : null,
     persistence: storage,
+    persistenceQueue: persistenceQueueStats(),
     emailVerification: oauthVerificationConfigured()
       ? "oauth2"
       : "discord_native",
@@ -1868,9 +2059,9 @@ async function respondHealth(
 app.get("/", respondHealth);
 app.get("/health", respondHealth);
 
-app.listen(PORT, "0.0.0.0", () => {
+const httpServer = app.listen(PORT, "0.0.0.0", () => {
   console.log(
-    `Health monitor do Gerais Bot disponível na porta ${PORT}`
+    `Health monitor do Bot disponível na porta ${PORT}`
   );
 });
 
@@ -1883,10 +2074,12 @@ async function shutdown(signal: string): Promise<void> {
 
   console.log(`Encerramento gracioso iniciado por ${signal}.`);
 
+  httpServer.close();
+  httpServer.closeIdleConnections();
   client.destroy();
-
-  await closePersistence();
-
+  const deadline = setTimeout(() => process.exit(1), 25_000);
+  deadline.unref();
+  try { await shield.flushState(); await closePersistence(); } finally { clearTimeout(deadline); }
   process.exit(0);
 }
 
@@ -1897,26 +2090,6 @@ process.once("SIGTERM", () => {
 process.once("SIGINT", () => {
   void shutdown("SIGINT");
 });
-
-console.log("[DISCORD] Testando endpoint do Gateway...");
-
-try {
-  const response = await fetch("https://discord.com/api/v10/gateway");
-
-  console.log(
-    `[DISCORD] GET /gateway respondeu HTTP ${response.status}`
-  );
-
-  if (response.ok) {
-    const data = (await response.json()) as { url?: string };
-
-    console.log(
-      `[DISCORD] ✅ Gateway encontrado: ${data.url ?? "não informado"}`
-    );
-  }
-} catch (error) {
-  console.error("[DISCORD] ❌ Erro ao acessar Gateway:", error);
-}
 
 console.log("[DISCORD] Iniciando conexão com o Gateway...");
 

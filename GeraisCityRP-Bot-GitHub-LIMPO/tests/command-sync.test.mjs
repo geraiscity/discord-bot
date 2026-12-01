@@ -32,11 +32,10 @@ function fakeApi(globalCommands = [], failGuildId = null) {
   return { api, operations };
 }
 
-test("sem servidor, publica globalmente uma única lista", async () => {
+test("sem servidor autorizado, não modifica comandos globais", async () => {
   const { api, operations } = fakeApi();
-  const result = await syncBotCommands({ guildIds: [], commands: current, api });
-  assert.deepEqual(operations, [["global", current.map((command) => command.name)]]);
-  assert.equal(result.scope, "global");
+  await assert.rejects(syncBotCommands({ guildIds: [], commands: current, api }), /Nenhum servidor autorizado/);
+  assert.deepEqual(operations, []);
 });
 
 test("sincroniza servidores e remove globais atuais e legados /spoiler e /seguranca", async () => {

@@ -13,7 +13,7 @@ import {
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { evaluateVerificationSignals } from "./verification-core.js";
-import { buildOauthAuthorizationUrl, oauthVerificationConfigured, type OAuthVerificationResult } from "./verification-oauth.js";
+import { buildOauthAuthorizationUrl, oauthVerificationConfigured, oauthVerificationRequested, type OAuthVerificationResult } from "./verification-oauth.js";
 import { loadStateFromDatabase, recordVerificationEvent, saveStateToDatabase } from "./persistence.js";
 
 const STATE_FILE = resolve(process.env.VERIFICATION_STATE_FILE || ".data/gerais-verification.json");
@@ -26,7 +26,10 @@ const DANGEROUS_ROLE_PERMISSIONS =
   PermissionFlagsBits.BanMembers |
   PermissionFlagsBits.KickMembers |
   PermissionFlagsBits.ModerateMembers |
-  PermissionFlagsBits.ManageWebhooks;
+  PermissionFlagsBits.ManageWebhooks |
+  PermissionFlagsBits.ManageMessages |
+  PermissionFlagsBits.MentionEveryone |
+  PermissionFlagsBits.ViewAuditLog;
 
 function numberEnv(name: string, fallback: number, min: number, max: number): number {
   const value = Number(process.env[name]);
@@ -69,36 +72,34 @@ function validVerificationConfig(parsed: VerificationConfig | null): parsed is V
 export async function loadVerificationConfig(): Promise<VerificationConfig | null> {
   if (cachedConfig !== undefined) return cachedConfig;
   const databaseConfig = await loadStateFromDatabase<VerificationConfig>(DATABASE_STATE_KEY);
-  if (validVerificationConfig(databaseConfig)) {
-    cachedConfig = databaseConfig;
-    return databaseConfig;
-  }
+  let local: VerificationConfig | null = null;
   try {
     const parsed = JSON.parse(await readFile(STATE_FILE, "utf8")) as VerificationConfig;
-    if (validVerificationConfig(parsed)) {
-      cachedConfig = parsed;
-      return parsed;
-    }
-  } catch {
-    // Arquivo ainda não existe ou está inválido: começa sem painel configurado.
-  }
-  cachedConfig = null;
-  return null;
+    if (validVerificationConfig(parsed)) local = parsed;
+  } catch { /* Arquivo ausente ou inválido. */ }
+  cachedConfig = validVerificationConfig(databaseConfig) ? databaseConfig : null;
+  if (local && (!cachedConfig || local.updatedAt >= cachedConfig.updatedAt)) cachedConfig = local;
+  return cachedConfig;
 }
 
+let saveChain: Promise<void> = Promise.resolve();
 export async function saveVerificationConfig(config: VerificationConfig | null): Promise<void> {
-  cachedConfig = config;
-  await mkdir(dirname(STATE_FILE), { recursive: true });
-  const temp = `${STATE_FILE}.${process.pid}.tmp`;
-  await writeFile(temp, JSON.stringify(config, null, 2), { mode: 0o600 });
-  await rename(temp, STATE_FILE);
-  await saveStateToDatabase(DATABASE_STATE_KEY, config);
+  const task = saveChain.then(async () => {
+    await mkdir(dirname(STATE_FILE), { recursive: true });
+    const temp = `${STATE_FILE}.${process.pid}.tmp`;
+    await writeFile(temp, JSON.stringify(config, null, 2), { mode: 0o600 });
+    await rename(temp, STATE_FILE);
+    cachedConfig = config;
+    await saveStateToDatabase(DATABASE_STATE_KEY, config);
+  });
+  saveChain = task.catch(() => undefined);
+  return task;
 }
 
 export function buildVerificationPanelEmbed(role: Role): EmbedBuilder {
   return new EmbedBuilder()
     .setColor(0x57f287)
-    .setAuthor({ name: "GERAIS CITY RP  •  VERIFICAÇÃO" })
+    .setAuthor({ name: "VERIFICAÇÃO" })
     .setTitle("✅ Verificação de acesso")
     .setDescription(
       "Para liberar o acesso ao servidor, confirme sua conta pelo botão abaixo.\n\n" +
@@ -115,7 +116,7 @@ export function buildVerificationPanelEmbed(role: Role): EmbedBuilder {
           : "") +
       `\nAo ser aprovado, você receberá automaticamente ${role}.`,
     )
-    .setFooter({ text: "Gerais City RP • Sistema automático de verificação" })
+    .setFooter({ text: "Sistema automático de verificação" })
     .setTimestamp();
 }
 
@@ -156,9 +157,11 @@ export function evaluateVerification(member: GuildMember, options?: { skipNative
 async function verificationRoleForMember(member: GuildMember): Promise<{ role: Role | null; error: string | null }> {
   const config = await loadVerificationConfig();
   if (!config?.enabled || config.guildId !== member.guild.id) return { role: null, error: "A verificação automática está desativada ou não configurada." };
-  const role = await member.guild.roles.fetch(config.roleId).catch(() => null);
+  const role = await member.guild.roles.fetch(config.roleId, { force: true }).catch(() => null);
   if (!role) return { role: null, error: "O cargo de verificação configurado não existe mais. Avise a administração." };
-  if ((role.permissions.bitfield & DANGEROUS_ROLE_PERMISSIONS) !== 0n) return { role: null, error: "O cargo configurado possui permissões administrativas e foi bloqueado por segurança." };
+  const staffIds = (process.env.MODERATION_ROLE_IDS ?? process.env.MODERATION_ROLE_ID ?? "").split(",").map(id => id.trim());
+  const staffNames = (process.env.MODERATION_ROLE_NAMES ?? "").split(",").map(name => name.trim().toLowerCase());
+  if (role.id === member.guild.id || role.managed || staffIds.includes(role.id) || staffNames.includes(role.name.toLowerCase()) || (role.permissions.bitfield & DANGEROUS_ROLE_PERMISSIONS) !== 0n) return { role: null, error: "O cargo configurado possui permissões administrativas e foi bloqueado por segurança." };
   if (!role.editable || !member.manageable) return { role: null, error: "O bot não consegue entregar o cargo de verificação. Coloque o cargo do bot acima do cargo verificado." };
   return { role, error: null };
 }
@@ -167,7 +170,7 @@ async function grantVerificationRole(member: GuildMember): Promise<{ ok: boolean
   const resolved = await verificationRoleForMember(member);
   if (!resolved.role) return { ok: false, role: null, message: resolved.error ?? "Cargo de verificação indisponível." };
   if (!member.roles.cache.has(resolved.role.id)) {
-    await member.roles.add(resolved.role, `Gerais City RP: verificação aprovada para ${member.id}`);
+    await member.roles.add(resolved.role, `Verificação: verificação aprovada para ${member.id}`);
   }
   return { ok: true, role: resolved.role, message: "Cargo de verificação liberado." };
 }
@@ -182,19 +185,24 @@ export async function handleVerificationButton(interaction: ButtonInteraction): 
     return;
   }
 
+  await interaction.deferReply({ ephemeral: true });
   const config = await loadVerificationConfig();
-  if (!config?.enabled || config.guildId !== interaction.guild.id) {
-    await interaction.reply({ content: "A verificação automática está desativada ou ainda não foi configurada.", ephemeral: true });
+  if (!config?.enabled || config.guildId !== interaction.guild.id || config.channelId !== interaction.channelId || interaction.message.author.id !== interaction.client.user?.id) {
+    await interaction.editReply({ content: "A verificação automática está desativada ou ainda não foi configurada." });
     return;
   }
 
-  const member = await interaction.guild.members.fetch(interaction.user.id).catch(() => null);
+  const member = await interaction.guild.members.fetch({ user: interaction.user.id, force: true }).catch(() => null);
   if (!member) {
-    await interaction.reply({ content: "Não consegui carregar seu perfil no servidor. Tente novamente em alguns segundos.", ephemeral: true });
+    await interaction.editReply({ content: "Não consegui carregar seu perfil no servidor. Tente novamente em alguns segundos." });
     return;
   }
 
   const usingOAuth = oauthVerificationConfigured();
+  if (oauthVerificationRequested() && !usingOAuth) {
+    await interaction.editReply("A verificação OAuth2 está temporariamente indisponível. Avise a administração.");
+    return;
+  }
   const decision = evaluateVerification(member, { skipNative: usingOAuth });
   if (!decision.ok) {
     void recordVerificationEvent({
@@ -205,15 +213,14 @@ export async function handleVerificationButton(interaction: ButtonInteraction): 
       accountAgeDays: decision.accountAgeDays,
       reason: decision.reason,
     });
-    await interaction.reply({
-      ephemeral: true,
+    await interaction.editReply({
       embeds: [
         new EmbedBuilder()
           .setColor(0xed4245)
           .setTitle("❌ Verificação não concluída")
           .setDescription(decision.reason)
           .addFields({ name: "Idade aproximada da conta", value: `${decision.accountAgeDays} dia(s)`, inline: true })
-          .setFooter({ text: "Gerais City RP • Verificação" }),
+          .setFooter({ text: "Verificação" }),
       ],
     });
     return;
@@ -228,8 +235,7 @@ export async function handleVerificationButton(interaction: ButtonInteraction): 
         .setEmoji("🔐")
         .setURL(url),
     );
-    await interaction.reply({
-      ephemeral: true,
+    await interaction.editReply({
       embeds: [new EmbedBuilder()
         .setColor(0x5865f2)
         .setTitle("🔐 Última etapa da verificação")
@@ -242,19 +248,18 @@ export async function handleVerificationButton(interaction: ButtonInteraction): 
 
   const granted = await grantVerificationRole(member);
   if (!granted.ok || !granted.role) {
-    await interaction.reply({ content: granted.message, ephemeral: true });
+    await interaction.editReply({ content: granted.message });
     return;
   }
   void recordVerificationEvent({ guildId: interaction.guild.id, userId: interaction.user.id, approved: true, method: "native", accountAgeDays: decision.accountAgeDays });
-  await interaction.reply({
-    ephemeral: true,
+  await interaction.editReply({
     embeds: [
       new EmbedBuilder()
         .setColor(0x57f287)
         .setTitle("✅ Verificação concluída!")
         .setDescription(`Tudo certo, ${interaction.user}. Sua conta atende aos requisitos automáticos e o cargo ${granted.role} foi liberado.`)
         .addFields({ name: "Idade aproximada da conta", value: `${decision.accountAgeDays} dia(s)`, inline: true })
-        .setFooter({ text: "Gerais City RP • Bem-vindo!" }),
+        .setFooter({ text: "Bem-vindo!" }),
     ],
   });
 }
@@ -269,7 +274,7 @@ export async function completeOAuthVerification(
   if (!config?.enabled || config.guildId !== guildId) return { ok: false, message: "O painel de verificação não está mais ativo." };
   const guild = client.guilds.cache.get(guildId) ?? await client.guilds.fetch(guildId).catch(() => null);
   if (!guild) return { ok: false, message: "O servidor configurado não está disponível para o bot." };
-  const member = await guild.members.fetch(userId).catch(() => null);
+  const member = await guild.members.fetch({ user: userId, force: true }).catch(() => null);
   if (!member) return { ok: false, message: "Sua conta não foi encontrada dentro do servidor." };
   const decision = evaluateVerification(member, { skipNative: true });
   if (!decision.ok) {

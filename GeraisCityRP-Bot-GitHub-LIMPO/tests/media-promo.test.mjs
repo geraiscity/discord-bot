@@ -80,3 +80,7 @@ test("modelos live e vídeo têm títulos, textos e botões diferentes", () => {
   assert.match(mediaPromoCopy("live", null).description, /TEM LIVE/);
   assert.match(mediaPromoCopy("video", null).description, /VÍDEO NOVO/);
 });
+
+test("perfil com escape inválido não derruba a divulgação", () => {
+  assert.deepEqual(platformAndHandle(new URL("https://twitch.tv/%E0%A4%A")), { platform: "Twitch", handle: null });
+});

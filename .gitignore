@@ -1,0 +1,7 @@
+# Runtime data and credentials (never commit)
+**/.data/
+**/.env
+**/.env.*
+!**/.env.example
+**/node_modules/
+**/*.log

@@ -61,7 +61,19 @@ const stats: BridgeStats = {
 };
 
 const recentEvents: RobloxBridgeEvent[] = [];
-const dedupe = new Map<string, number>();
+const dedupe = new Map<string, { at: number; id: string }>();
+const pendingIds = new Set<string>();
+const MAX_DEDUPE = 50_000;
+const MAX_RATE_KEYS = 5_000;
+const MAX_IN_FLIGHT = 64;
+let inFlight = 0;
+let lastCleanupAt = 0;
+function cleanupCaches(now: number): void {
+  if (now - lastCleanupAt < 15_000) return;
+  lastCleanupAt = now;
+  for (const [key, value] of dedupe) if (now - value.at >= 600_000) dedupe.delete(key);
+  for (const [key, value] of serverRate) if (now - value.startedAt >= 60_000) serverRate.delete(key);
+}
 const serverRate = new Map<string, { startedAt: number; count: number }>();
 
 const CATEGORY_COLOR: Record<RobloxLogCategory, number> = {
@@ -98,6 +110,7 @@ function normalizeString(value: unknown, max = 300): string | undefined {
 }
 
 function normalizeNumber(value: unknown): number | undefined {
+  if (typeof value !== "number" && (typeof value !== "string" || !value.trim())) return undefined;
   const numeric = typeof value === "number" ? value : Number(value);
   return Number.isFinite(numeric) ? numeric : undefined;
 }
@@ -141,7 +154,7 @@ function deriveSeverity(event: string, requested: RobloxLogSeverity, data: Recor
   const suspicious = numberEnv("ROBLOX_MONEY_SUSPICIOUS", 500_000);
   const critical = numberEnv("ROBLOX_MONEY_CRITICAL", 1_000_000);
   if (amount >= critical) return "critical";
-  if (amount >= suspicious) return "suspicious";
+  if (amount >= suspicious && severityRank(requested) < severityRank("suspicious")) return "suspicious";
   if (amount >= warning && requested === "info") return "warning";
   return requested;
 }
@@ -166,7 +179,9 @@ function isAuthorized(req: Request): boolean {
 function allowRate(serverKey: string): boolean {
   const now = Date.now();
   const max = numberEnv("ROBLOX_BRIDGE_MAX_EVENTS_PER_MINUTE", 180);
+  cleanupCaches(now);
   const current = serverRate.get(serverKey);
+  if (!current && serverRate.size >= MAX_RATE_KEYS) return false;
   if (!current || now - current.startedAt >= 60_000) {
     serverRate.set(serverKey, { startedAt: now, count: 1 });
     return true;
@@ -225,19 +240,25 @@ function buildEventEmbed(event: RobloxBridgeEvent): EmbedBuilder {
   const playerName = event.player?.displayName || event.player?.username || "Não informado";
   const embed = new EmbedBuilder()
     .setColor(event.severity === "critical" ? 0xed4245 : event.severity === "suspicious" ? 0xf47b20 : CATEGORY_COLOR[event.category])
-    .setAuthor({ name: `GERAIS CITY • ${CATEGORY_LABEL[event.category]}` })
+    .setAuthor({ name: `ROBLOX • ${CATEGORY_LABEL[event.category]}` })
     .setTitle(`${event.severity === "critical" ? "🚨 " : event.severity === "suspicious" ? "⚠️ " : ""}${eventTitle(event)}`)
     .setFooter({ text: `Evento ${event.id} • ${event.severity.toUpperCase()}` })
     .setTimestamp(event.receivedAt);
 
-  const fields: Array<{ name: string; value: string; inline?: boolean }> = [];
+  const fields: Array<{ name: string; value: string; inline?: boolean }> = [
+    { name: "Tipo de evento", value: event.event, inline: true },
+    { name: "Recebido em", value: `<t:${Math.floor(event.receivedAt / 1000)}:F>`, inline: true },
+  ];
   if (event.player?.userId || event.player?.username || event.player?.displayName) {
     fields.push({ name: "Jogador", value: `${playerName}${event.player?.username && event.player.username !== playerName ? ` (@${event.player.username})` : ""}`, inline: true });
     if (event.player.userId) fields.push({ name: "UserId", value: `\`${event.player.userId}\``, inline: true });
   }
   if (event.server?.name || event.server?.jobId) {
-    fields.push({ name: "Servidor", value: event.server?.name || `\`${event.server?.jobId?.slice(0, 32)}\``, inline: true });
+    fields.push({ name: "Servidor", value: event.server?.name || "Nome indisponível", inline: true });
   }
+
+  if (event.server?.jobId) fields.push({ name: "JobId", value: `\`${event.server.jobId}\`` });
+  if (event.server?.placeId) fields.push({ name: "PlaceId", value: `\`${event.server.placeId}\``, inline: true });
 
   const data = event.data;
   if (event.category === "economy") {
@@ -259,17 +280,26 @@ function buildEventEmbed(event: RobloxBridgeEvent): EmbedBuilder {
     if (location) fields.push({ name: "Local", value: location, inline: false });
   }
 
-  const preferredKeys = ["action", "reason", "source", "item", "quantity", "vehicle", "speed", "distance", "remote", "details"];
+  const preferredKeys = ["action", "reason", "source", "item", "quantity", "vehicle", "vehicleId", "speed", "distance", "location", "remote", "targetUserId", "targetUsername", "transactionId", "sessionSeconds", "result"];
+  const labels: Record<string, string> = { action: "Ação", reason: "Motivo", source: "Origem", item: "Item", quantity: "Quantidade", vehicle: "Veículo", vehicleId: "ID do veículo", speed: "Velocidade", distance: "Distância", location: "Local", remote: "Remote", targetUserId: "ID do alvo", targetUsername: "Nome do alvo", transactionId: "ID da transação", sessionSeconds: "Sessão (segundos)", result: "Resultado informado" };
   for (const key of preferredKeys) {
     if (fields.length >= 20) break;
-    const value = fieldValue(data[key]);
-    if (value) fields.push({ name: key.charAt(0).toUpperCase() + key.slice(1), value, inline: value.length < 60 });
+    const raw = data[key];
+    if (raw !== null && typeof raw === "object") continue; // Não expor payloads arbitrários.
+    const value = fieldValue(raw);
+    if (value) fields.push({ name: labels[key] ?? key, value: /(?:senha|password|token|secret|segredo|bearer|api[_ -]?key)/i.test(value) ? "Omitido por segurança" : value, inline: value.length < 60 });
   }
 
   if (!fields.length) {
     embed.setDescription("Evento recebido do servidor Roblox.");
   } else {
-    embed.addFields(fields.slice(0, 20));
+    let remaining = 5_000;
+    for (const field of fields.slice(0, 20)) {
+      const value = field.value.slice(0, Math.min(1024, remaining - field.name.length));
+      if (!value || remaining <= field.name.length) break;
+      embed.addFields({ ...field, value });
+      remaining -= field.name.length + value.length;
+    }
   }
   return embed;
 }
@@ -278,6 +308,10 @@ async function resolveTextChannel(client: Client, guild: Guild, id: string | und
   if (!id) return null;
   const channel = await guild.channels.fetch(id).catch(() => null);
   if (channel?.type !== ChannelType.GuildText) return null;
+  if (channel.permissionsFor(guild.roles.everyone)?.has(PermissionFlagsBits.ViewChannel) !== false) {
+    console.warn(`[ROBLOX] Canal de logs ${id} sem privacidade confirmada; envio recusado.`);
+    return null;
+  }
   const me = guild.members.me;
   const permissions = me ? channel.permissionsFor(me) : null;
   if (!permissions?.has(PermissionFlagsBits.ViewChannel) || !permissions.has(PermissionFlagsBits.SendMessages) || !permissions.has(PermissionFlagsBits.EmbedLinks)) return null;
@@ -286,13 +320,13 @@ async function resolveTextChannel(client: Client, guild: Guild, id: string | und
 
 async function targetGuild(client: Client): Promise<Guild | null> {
   const preferred = process.env.ROBLOX_BRIDGE_GUILD_ID?.trim() || process.env.DISCORD_GUILD_ID?.trim();
-  if (preferred) return client.guilds.fetch(preferred).catch(() => null);
+  if (preferred) return client.guilds.cache.get(preferred) ?? null;
   return client.guilds.cache.size === 1 ? client.guilds.cache.first() ?? null : null;
 }
 
 function shouldSendGeneral(event: RobloxBridgeEvent): boolean {
   if (process.env.ROBLOX_LOG_VERBOSE === "true") return severityRank(event.severity) < severityRank("suspicious");
-  if (event.event === "player.death" || event.category === "staff") return true;
+  if (["player.join", "player.leave", "player.death"].includes(event.event) || event.category === "staff") return true;
   if (event.category === "system" && severityRank(event.severity) <= severityRank("warning")) return true;
   return false;
 }
@@ -305,19 +339,23 @@ function shouldSendSecurity(event: RobloxBridgeEvent): boolean {
 
 async function dispatch(client: Client, event: RobloxBridgeEvent): Promise<void> {
   const guild = await targetGuild(client);
-  if (!guild) return;
-  const generalId = process.env.GERAIS_LOG_CHANNEL_ID?.trim() || process.env.ROBLOX_LOG_CHANNEL_ID?.trim();
+  if (!guild) throw new Error("Servidor Discord do Roblox Bridge indisponível.");
+  const generalId = process.env.ROBLOX_LOG_CHANNEL_ID?.trim() || process.env.GERAIS_LOG_CHANNEL_ID?.trim();
   const securityId = process.env.SECURITY_ALERT_CHANNEL_ID?.trim() || process.env.SECURITY_LOG_CHANNEL_ID?.trim();
+  const specificId = process.env[`ROBLOX_LOG_${event.category.toUpperCase()}_CHANNEL_ID`]?.trim();
+  if (!shouldSendSecurity(event) && !shouldSendGeneral(event) && !specificId) return;
   const embed = buildEventEmbed(event);
 
   if (shouldSendSecurity(event)) {
-    const channel = await resolveTextChannel(client, guild, securityId);
-    if (channel) await channel.send({ embeds: [embed], allowedMentions: { parse: [] } }).catch(() => undefined);
+    const channel = await resolveTextChannel(client, guild, securityId || (event.category === "security" ? specificId : undefined));
+    if (!channel) throw new Error("Canal privado de segurança Roblox indisponível.");
+    await channel.send({ embeds: [embed], allowedMentions: { parse: [] } });
     return;
   }
-  if (shouldSendGeneral(event)) {
-    const channel = await resolveTextChannel(client, guild, generalId);
-    if (channel) await channel.send({ embeds: [embed], allowedMentions: { parse: [] } }).catch(() => undefined);
+  if (shouldSendGeneral(event) || specificId) {
+    const channel = await resolveTextChannel(client, guild, specificId || generalId);
+    if (!channel) throw new Error("Canal privado de logs Roblox indisponível.");
+    await channel.send({ embeds: [embed], allowedMentions: { parse: [] } });
   }
 }
 
@@ -328,7 +366,7 @@ function normalizeIncoming(body: unknown): RobloxBridgeEvent | null {
   const playerRaw = safeObject(input.player);
   const serverRaw = safeObject(input.server);
   const data = safeObject(input.data);
-  const category = categoryForEvent(eventName);
+  const category = categoryForEvent(eventName.toLowerCase());
   const requestedSeverity = normalizeSeverity(input.severity);
   return {
     id: makeId(),
@@ -379,28 +417,30 @@ export function registerRobloxBridgeRoutes(app: Express, client: Client): void {
       res.status(400).json({ ok: false, error: "invalid_event" });
       return;
     }
+    const now = Date.now();
+    cleanupCaches(now);
     const serverKey = event.server?.jobId || "unknown";
-    if (!allowRate(serverKey)) {
-      stats.rejected += 1;
-      res.status(429).json({ ok: false, error: "rate_limited" });
+    const externalId = normalizeString(safeObject(req.body).eventId, 120);
+    const dedupeKey = externalId ? JSON.stringify([serverKey, externalId]) : null;
+    const previous = dedupeKey ? dedupe.get(dedupeKey) : undefined;
+    if (previous && now - previous.at < 600_000) {
+      res.status(202).json({ ok: true, duplicate: true, id: previous.id });
       return;
     }
-    const externalId = normalizeString(safeObject(req.body).eventId, 120);
-    if (externalId) {
-      const previous = dedupe.get(externalId);
-      if (previous && Date.now() - previous < 10 * 60_000) {
-        res.status(202).json({ ok: true, duplicate: true, id: event.id });
-        return;
-      }
-      dedupe.set(externalId, Date.now());
-      if (dedupe.size > 1000) {
-        const cutoff = Date.now() - 10 * 60_000;
-        for (const [id, at] of dedupe) if (at < cutoff) dedupe.delete(id);
-      }
+    if ((dedupeKey && pendingIds.has(dedupeKey)) || inFlight >= MAX_IN_FLIGHT || (dedupeKey && !previous && dedupe.size >= MAX_DEDUPE)) {
+      stats.rejected += 1;
+      res.set("Retry-After", "5").status(503).json({ ok: false, error: "bridge_busy" });
+      return;
     }
-
-    remember(event);
-    void recordRobloxEvent({
+    if (!allowRate(serverKey)) {
+      stats.rejected += 1;
+      res.set("Retry-After", "60").status(429).json({ ok: false, error: "rate_limited" });
+      return;
+    }
+    if (dedupeKey) pendingIds.add(dedupeKey);
+    inFlight++;
+    try {
+      await recordRobloxEvent({
       id: event.id,
       guildId: process.env.ROBLOX_BRIDGE_GUILD_ID?.trim() || process.env.DISCORD_GUILD_ID?.trim() || "auto",
       eventType: event.event,
@@ -411,8 +451,16 @@ export function registerRobloxBridgeRoutes(app: Express, client: Client): void {
       jobId: event.server?.jobId ?? null,
       payload: { player: event.player ?? null, server: event.server ?? null, data: event.data },
       createdAt: event.receivedAt,
-    });
-    void dispatch(client, event);
+      });
+    } catch {
+      inFlight--;
+      stats.rejected++;
+      res.set("Retry-After", "5").status(503).json({ ok: false, error: "storage_unavailable" });
+      return;
+    } finally { if (dedupeKey) pendingIds.delete(dedupeKey); }
+    if (dedupeKey) dedupe.set(dedupeKey, { at: now, id: event.id });
+    remember(event);
+    void dispatch(client, event).catch(() => console.error("[ROBLOX] Falha de entrega", event.id)).finally(() => { inFlight--; });
     res.status(202).json({ ok: true, id: event.id, severity: event.severity });
   });
 

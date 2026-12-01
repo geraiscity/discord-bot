@@ -2,6 +2,8 @@ import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import type express from "express";
 
 const STATE_TTL_MS = 10 * 60_000;
+const MAX_CONSUMED_STATES = 10_000;
+const consumedStates = new Map<string, number>();
 
 export const oauthVerificationEnvironment = {
   clientId: process.env.DISCORD_CLIENT_ID?.trim() ?? "",
@@ -34,12 +36,24 @@ export interface OAuthVerificationResult {
   message: string;
 }
 
+export function validOAuthRedirect(value: string): boolean {
+  try {
+    const url = new URL(value);
+    return url.protocol === "https:" && !url.username && !url.password && !url.hash &&
+      !url.search && url.pathname === "/auth/discord/callback";
+  } catch { return false; }
+}
+
+export function oauthVerificationRequested(): boolean {
+  return Boolean(oauthVerificationEnvironment.redirectUri || oauthVerificationEnvironment.stateSecret);
+}
+
 export function oauthVerificationConfigured(): boolean {
   const env = oauthVerificationEnvironment;
   return Boolean(
     /^\d{15,22}$/.test(env.clientId) &&
     env.clientSecret.length >= 16 &&
-    /^https?:\/\//i.test(env.redirectUri) &&
+    validOAuthRedirect(env.redirectUri) &&
     env.stateSecret.length >= 32
   );
 }
@@ -65,7 +79,7 @@ export function createVerificationState(guildId: string, userId: string, now = D
 }
 
 export function verifyVerificationState(value: string, now = Date.now()): SignedState | null {
-  if (!oauthVerificationConfigured()) return null;
+  if (!oauthVerificationConfigured() || value.length > 1024 || !/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(value)) return null;
   const [payload, signature, extra] = value.split(".");
   if (!payload || !signature || extra) return null;
   const expected = sign(payload);
@@ -74,13 +88,23 @@ export function verifyVerificationState(value: string, now = Date.now()): Signed
   if (receivedBuffer.length !== expectedBuffer.length || !timingSafeEqual(receivedBuffer, expectedBuffer)) return null;
   try {
     const decoded = JSON.parse(Buffer.from(payload, "base64url").toString("utf8")) as SignedState;
-    if (!/^\d{15,22}$/.test(decoded.u) || !/^\d{15,22}$/.test(decoded.g)) return null;
+    if (typeof decoded.u !== "string" || typeof decoded.g !== "string" || !/^\d{15,22}$/.test(decoded.u) || !/^\d{15,22}$/.test(decoded.g)) return null;
     if (!Number.isFinite(decoded.t) || now - decoded.t < -30_000 || now - decoded.t > STATE_TTL_MS) return null;
     if (typeof decoded.n !== "string" || decoded.n.length < 8) return null;
     return decoded;
   } catch {
     return null;
   }
+}
+
+/** Cada estado é aceito uma única vez por processo. Saturação nunca libera reuso. */
+export function consumeVerificationState(value: string, now = Date.now()): SignedState | null {
+  const state = verifyVerificationState(value, now);
+  if (!state) return null;
+  for (const [nonce, expiry] of consumedStates) if (expiry < now) consumedStates.delete(nonce);
+  if (consumedStates.has(state.n) || consumedStates.size >= MAX_CONSUMED_STATES) return null;
+  consumedStates.set(state.n, state.t + STATE_TTL_MS);
+  return state;
 }
 
 export function buildOauthAuthorizationUrl(guildId: string, userId: string): string {
@@ -157,9 +181,10 @@ export function registerVerificationOAuthRoutes(
   }
 
   app.get(callbackPath, async (req, res) => {
+    res.set({ "Cache-Control": "no-store", "Referrer-Policy": "no-referrer", "X-Content-Type-Options": "nosniff", "X-Frame-Options": "DENY" });
     const code = typeof req.query.code === "string" ? req.query.code : "";
     const stateValue = typeof req.query.state === "string" ? req.query.state : "";
-    const state = verifyVerificationState(stateValue);
+    const state = code && code.length <= 1024 ? consumeVerificationState(stateValue) : null;
     if (!code || !state) {
       res.status(400).type("html").send(htmlPage("Verificação inválida", "A solicitação expirou ou não corresponde a uma verificação iniciada no Discord.", false));
       return;
@@ -180,7 +205,7 @@ export function registerVerificationOAuthRoutes(
       const result = await complete(state.g, state.u, currentUser.verified === true);
       res.status(result.ok ? 200 : 403).type("html").send(htmlPage(result.ok ? "Verificação concluída" : "Verificação recusada", result.message, result.ok));
     } catch (error) {
-      console.error("Falha no OAuth2 de verificação:", error);
+      console.error("Falha no OAuth2 de verificação:", error instanceof Error ? error.name : "erro desconhecido");
       res.status(500).type("html").send(htmlPage("Erro temporário", "Não foi possível finalizar a verificação agora. Tente novamente em alguns instantes.", false));
     } finally {
       if (accessToken) void revokeToken(accessToken);
