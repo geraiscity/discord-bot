@@ -18,12 +18,16 @@ export class PersistenceOutbox {
   private pending = 0;
   private files: Map<string, number> | null = null;
   private bytes = 0;
-  constructor(
-    private readonly directory: string,
-    private readonly maxFiles = 2000,
-    private readonly maxBytes = 64 * 1024 * 1024,
-    private readonly maxEntryBytes = 160 * 1024,
-  ) {}
+  private readonly directory: string;
+  private readonly maxFiles: number;
+  private readonly maxBytes: number;
+  private readonly maxEntryBytes: number;
+  constructor(directory: string, maxFiles = 2000, maxBytes = 64 * 1024 * 1024, maxEntryBytes = 160 * 1024) {
+    this.directory = directory;
+    this.maxFiles = maxFiles;
+    this.maxBytes = maxBytes;
+    this.maxEntryBytes = maxEntryBytes;
+  }
 
   private serialize<T>(work: () => Promise<T>): Promise<T> {
     const task = this.tail.then(work);
