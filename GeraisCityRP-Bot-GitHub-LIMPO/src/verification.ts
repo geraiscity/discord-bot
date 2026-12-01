@@ -72,30 +72,28 @@ function validVerificationConfig(parsed: VerificationConfig | null): parsed is V
 export async function loadVerificationConfig(): Promise<VerificationConfig | null> {
   if (cachedConfig !== undefined) return cachedConfig;
   const databaseConfig = await loadStateFromDatabase<VerificationConfig>(DATABASE_STATE_KEY);
-  if (validVerificationConfig(databaseConfig)) {
-    cachedConfig = databaseConfig;
-    return databaseConfig;
-  }
+  let local: VerificationConfig | null = null;
   try {
     const parsed = JSON.parse(await readFile(STATE_FILE, "utf8")) as VerificationConfig;
-    if (validVerificationConfig(parsed)) {
-      cachedConfig = parsed;
-      return parsed;
-    }
-  } catch {
-    // Arquivo ainda não existe ou está inválido: começa sem painel configurado.
-  }
-  cachedConfig = null;
-  return null;
+    if (validVerificationConfig(parsed)) local = parsed;
+  } catch { /* Arquivo ausente ou inválido. */ }
+  cachedConfig = validVerificationConfig(databaseConfig) ? databaseConfig : null;
+  if (local && (!cachedConfig || local.updatedAt >= cachedConfig.updatedAt)) cachedConfig = local;
+  return cachedConfig;
 }
 
+let saveChain: Promise<void> = Promise.resolve();
 export async function saveVerificationConfig(config: VerificationConfig | null): Promise<void> {
-  cachedConfig = config;
-  await mkdir(dirname(STATE_FILE), { recursive: true });
-  const temp = `${STATE_FILE}.${process.pid}.tmp`;
-  await writeFile(temp, JSON.stringify(config, null, 2), { mode: 0o600 });
-  await rename(temp, STATE_FILE);
-  await saveStateToDatabase(DATABASE_STATE_KEY, config);
+  const task = saveChain.then(async () => {
+    await mkdir(dirname(STATE_FILE), { recursive: true });
+    const temp = `${STATE_FILE}.${process.pid}.tmp`;
+    await writeFile(temp, JSON.stringify(config, null, 2), { mode: 0o600 });
+    await rename(temp, STATE_FILE);
+    cachedConfig = config;
+    await saveStateToDatabase(DATABASE_STATE_KEY, config);
+  });
+  saveChain = task.catch(() => undefined);
+  return task;
 }
 
 export function buildVerificationPanelEmbed(role: Role): EmbedBuilder {
