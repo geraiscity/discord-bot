@@ -19,6 +19,10 @@ import { dirname, resolve } from "node:path";
 import {
   AuditEntryDeduper,
   auditRoleDeltaMatches,
+  auditPermissionChangeMatches,
+  auditWebhookChannelMatches,
+  shouldTimeoutJoinRisk,
+  shouldExtendTimeout,
   detectSensitiveContent,
   isPrivilegedPermissionChange,
   isProtectedChannel,
@@ -164,6 +168,7 @@ export class GeraisShield {
   private readonly containmentInProgress = new Set<string>();
   private readonly auditDeduper = new AuditEntryDeduper();
   private pendingLockdown = false;
+  private recoveringLockdown = false;
   private readonly observedPrivateChannels = new Set<string>();
   private readonly allowedBotIds = new Set(securityEnvironment.allowedBotIds);
   private readonly trustedAdminIds = new Set(securityEnvironment.trustedAdminIds);
@@ -902,14 +907,13 @@ export class GeraisShield {
 
   async memberJoin(member: GuildMember): Promise<void> {
     if (!this.isActive(member.guild.id)) return;
-    const count = this.joins.record(member.guild.id);
-
     if (member.user.bot) {
       await this.handleBotJoin(member);
       return;
     }
 
-    const risk = scoreJoinRisk({
+    const count = this.joins.record(member.guild.id);
+    const riskInput = {
       accountAgeMs: Math.max(0, Date.now() - member.user.createdTimestamp),
       defaultAvatar: member.user.avatar === null,
       username: member.user.username,
@@ -917,11 +921,14 @@ export class GeraisShield {
       raidThreshold: securityEnvironment.joinThreshold,
       isBot: false,
       botAllowed: true,
-    });
+    };
+    const risk = scoreJoinRisk(riskInput);
     if (risk.score >= securityEnvironment.riskThreshold && !this.isCooling(`risk:${member.guild.id}:${member.id}`, 5 * 60_000)) {
       await this.alert(member.guild, "Entrada com Risk Score elevado", `Membro: <@${member.id}> • Score: **${risk.score}**/${securityEnvironment.riskThreshold}. Sinais: ${risk.factors.join(", ") || "nenhum"}.`, count >= securityEnvironment.joinThreshold);
-      if (this.canAutomate() && member.moderatable) {
-        await member.timeout(securityEnvironment.quarantineMinutes * 60_000, `Gerais Shield Final: Risk Score ${risk.score}`).catch(() => undefined);
+      const duration = securityEnvironment.quarantineMinutes * 60_000;
+      if (this.canAutomate() && shouldTimeoutJoinRisk(riskInput, securityEnvironment.riskThreshold) && member.moderatable && shouldExtendTimeout(member.communicationDisabledUntilTimestamp, duration)) {
+        const applied = await member.timeout(duration, `Gerais Shield Final: Risk Score ${risk.score}`).then(() => true).catch(() => false);
+        if (!applied) await this.alert(member.guild, "Falha ao restringir entrada suspeita", `Membro: <@${member.id}>. Revise permissões e hierarquia.`, true);
       }
     }
 
@@ -948,7 +955,8 @@ export class GeraisShield {
     const actorId = await this.executorFromAudit(member.guild, AuditLogEvent.BotAdd, member.id);
     await this.alert(member.guild, "Bot não autorizado detectado", `Bot: <@${member.id}> • adicionado por: ${actorId ? `<@${actorId}>` : "não identificado"}. O bot não está na allowlist anti-cópia.`, true);
     if (!this.canAutomate()) return;
-    if (member.kickable) await member.kick("Gerais Shield Final: bot não autorizado / proteção anti-cópia").catch(() => undefined);
+    const removed = member.kickable && await member.kick("Gerais Shield Final: bot não autorizado / proteção anti-cópia").then(() => true).catch(() => false);
+    if (!removed) await this.alert(member.guild, "Bot não autorizado permanece no servidor", `Bot: <@${member.id}>. Remoção não confirmada; revise manualmente.`, true);
     if (actorId && !this.isTrustedAdmin(actorId) && actorId !== member.guild.ownerId && actorId !== this.client.user?.id) await this.contain(member.guild, actorId, "adição de bot não autorizado");
   }
 
@@ -964,18 +972,21 @@ export class GeraisShield {
 
   private async restoreLockdown(guild: Guild): Promise<boolean> {
     const current = this.lockdown;
-    if (!current || current.guildId !== guild.id) return false;
+    if (!current || current.guildId !== guild.id || this.recoveringLockdown) return false;
+    this.recoveringLockdown = true;
     try {
       const latest = await guild.fetch();
-      if (latest.verificationLevel === 4) await latest.setVerificationLevel(current.previousLevel as Guild["verificationLevel"], "Gerais Shield Final: fim do bloqueio emergencial");
+      const restored = latest.verificationLevel === 4;
+      if (restored) await latest.setVerificationLevel(current.previousLevel as Guild["verificationLevel"], "Gerais Shield Final: fim do bloqueio emergencial");
       this.lockdown = null;
       this.queueSave();
-      await this.alert(guild, "Fim do bloqueio emergencial", "Nível de verificação anterior restaurado.");
+      await this.alert(guild, "Fim do bloqueio emergencial", restored ? "Nível de verificação anterior restaurado." : "A verificação foi modificada externamente; configuração atual preservada.");
       return true;
     } catch (error) {
       console.error("Gerais Shield Final: falha ao restaurar verificação", error);
+      setTimeout(() => { if (this.lockdown === current) void this.restoreLockdown(guild); }, 60_000).unref();
       return false;
-    }
+    } finally { this.recoveringLockdown = false; }
   }
 
   async message(message: Message): Promise<void> {
@@ -989,14 +1000,18 @@ export class GeraisShield {
     const spamCount = this.messages.record(`${message.guildId}:${message.author.id}`);
     const reason = detection ?? (mentions >= 6 ? "menções em massa" : spamCount >= securityEnvironment.spamThreshold ? "flood" : null);
     if (!reason) return;
-    if (this.canAutomate()) await message.delete().catch(() => undefined);
+    const removalAttempted = this.canAutomate();
+    const removed = removalAttempted && await message.delete().then(() => true).catch(() => false);
     const violationCount = this.violations.record(`${message.guildId}:${message.author.id}`);
     if (!this.isCooling(`msg:${message.guildId}:${message.author.id}:${reason}`, 20_000)) {
-      await this.alert(message.guild, "Mensagem suspeita identificada", `Autor: <@${message.author.id}> • canal: <#${message.channelId}> • tipo: **${reason}**. ${this.canAutomate() ? "Remoção solicitada." : this.safeMode ? "Safe Mode: somente alerta." : "Somente alerta."}\nO conteúdo original não é copiado para os logs.`, detection === "possivel_token");
+      await this.alert(message.guild, "Mensagem suspeita identificada", `Autor: <@${message.author.id}> • canal: <#${message.channelId}> • tipo: **${reason}**. ${removed ? "Mensagem removida." : removalAttempted ? "Falha na remoção; revise as permissões." : this.safeMode ? "Safe Mode: somente alerta." : "Somente alerta."}\nO conteúdo original não é copiado para os logs.`, detection === "possivel_token");
     }
-    if (this.canAutomate() && violationCount === 3) {
-      const member = await message.guild.members.fetch(message.author.id).catch(() => null);
-      if (member?.moderatable) await member.timeout(10 * 60_000, "Gerais Shield Final: 3 infrações em 60 segundos").catch(() => undefined);
+    if (this.canAutomate() && violationCount >= 3 && !this.isCooling(`spam-timeout:${message.guildId}:${message.author.id}`, 60_000)) {
+      const member = await message.guild.members.fetch({ user: message.author.id, force: true }).catch(() => null);
+      if (this.canAutomate() && member?.moderatable && shouldExtendTimeout(member.communicationDisabledUntilTimestamp, 10 * 60_000)) {
+        const applied = await member.timeout(10 * 60_000, "Gerais Shield Final: 3 infrações em 60 segundos").then(() => true).catch(() => false);
+        if (!applied) await this.alert(message.guild, "Falha ao restringir flood", `Membro: <@${member.id}>.`, true);
+      }
     }
   }
 
@@ -1039,7 +1054,7 @@ export class GeraisShield {
 
   private async executorFromAudit(
     guild: Guild, type: AuditLogEvent, targetId: string,
-    options: { dedupe?: boolean; matches?: (changes: readonly { key: string; new?: unknown }[]) => boolean } = {},
+    options: { dedupe?: boolean; matches?: (changes: readonly { key: string; old?: unknown; new?: unknown }[]) => boolean } = {},
   ): Promise<string | null> {
     try {
       const observedAt = Date.now();
@@ -1092,7 +1107,10 @@ export class GeraisShield {
     }
     if (actorId && count >= securityEnvironment.creationThreshold && this.canAutomate()) {
       await this.contain(guild, actorId, "criação em massa / possível clone");
-      if (securityEnvironment.blockMassCreation && remove) await remove().catch(() => undefined);
+      if (this.canAutomate() && securityEnvironment.blockMassCreation && remove) {
+        const removed = await remove().then(() => true).catch(() => false);
+        if (!removed) await this.alert(guild, "Falha ao remover criação não autorizada", `Alvo: \`${targetId}\`.`, true);
+      }
     }
   }
 
@@ -1102,7 +1120,7 @@ export class GeraisShield {
     if (this.containmentInProgress.has(key) || this.isCooling(`contain:${key}`, 30_000)) return false;
     this.containmentInProgress.add(key);
     try {
-      const member = await guild.members.fetch(actorId).catch(() => null);
+      const member = await guild.members.fetch({ user: actorId, force: true }).catch(() => null);
       if (!member || !member.manageable || !this.canAutomate()) {
         await this.alert(guild, "Contenção manual necessária", `Não consigo conter <@${actorId}> automaticamente. Motivo detectado: ${reason}.`, true);
         return false;
@@ -1113,7 +1131,7 @@ export class GeraisShield {
         if (!this.canAutomate()) break;
         if (await member.roles.remove(role, `Gerais Shield Final: ${reason}`).then(() => true).catch(() => false)) removed.push(role.id);
       }
-      const timedOut = this.canAutomate() && member.moderatable
+      const timedOut = this.canAutomate() && member.moderatable && shouldExtendTimeout(member.communicationDisabledUntilTimestamp, 60 * 60_000)
         ? await member.timeout(60 * 60_000, `Gerais Shield Final: contenção (${reason})`).then(() => true).catch(() => false)
         : false;
       const success = removed.length > 0 || timedOut;
@@ -1174,11 +1192,16 @@ export class GeraisShield {
     const dangerous = isPrivilegedPermissionChange(oldRole.permissions.bitfield, newRole.permissions.bitfield, CRITICAL_PERMISSIONS);
     const everyoneChanged = newRole.id === newRole.guild.id && oldRole.permissions.bitfield !== newRole.permissions.bitfield;
     if (!dangerous && !everyoneChanged) return;
-    const actorId = await this.executorFromAudit(newRole.guild, AuditLogEvent.RoleUpdate, newRole.id);
+    const actorId = await this.executorFromAudit(newRole.guild, AuditLogEvent.RoleUpdate, newRole.id, {
+      matches: changes => auditPermissionChangeMatches(changes, oldRole.permissions.bitfield, newRole.permissions.bitfield),
+    });
     if (actorId && this.isOwner(actorId)) return;
     await this.alert(newRole.guild, everyoneChanged ? "Permissões do @everyone alteradas" : "Elevação de permissões em cargo", `Cargo: <@&${newRole.id}> • responsável: ${actorId ? `<@${actorId}>` : "não confirmado"}.`, true);
     if (this.canAutomate() && actorId && actorId !== this.client.user?.id && !this.isTrustedAdmin(actorId)) {
-      await newRole.setPermissions(oldRole.permissions, "Gerais Shield Final: alteração privilegiada não autorizada").catch(() => undefined);
+      const latest = await newRole.guild.roles.fetch(newRole.id, { force: true }).catch(() => null);
+      if (!this.canAutomate() || latest?.permissions.bitfield !== newRole.permissions.bitfield) return;
+      const reverted = await latest.setPermissions(oldRole.permissions, "Gerais Shield Final: alteração privilegiada não autorizada").then(() => true).catch(() => false);
+      if (!reverted) await this.alert(newRole.guild, "Falha ao reverter permissões", `Cargo: <@&${newRole.id}>.`, true);
     }
   }
 
@@ -1205,22 +1228,27 @@ export class GeraisShield {
   }
 
   async webhookUpdate(channel: TextChannel): Promise<void> {
-    if (!this.isActive(channel.guild.id) || this.isCooling(`webhook:${channel.id}`, 5000)) return;
-    let recent: { type: AuditLogEvent; actorId: string | null; targetId: string | null } | null = null;
-    for (const type of [AuditLogEvent.WebhookCreate, AuditLogEvent.WebhookUpdate, AuditLogEvent.WebhookDelete]) {
-      try {
-        const logs = await channel.guild.fetchAuditLogs({ type, limit: 5 });
-        const entry = logs.entries.find((item) => Date.now() - item.createdTimestamp <= 15_000);
-        if (entry) { recent = { type, actorId: entry.executorId ?? null, targetId: entry.targetId ?? null }; break; }
-      } catch { /* sem auditoria */ }
+    if (!this.isActive(channel.guild.id)) return;
+    const observedAt = Date.now();
+    await new Promise(done => setTimeout(done, 900));
+    const logs = await channel.guild.fetchAuditLogs({ type: AuditLogEvent.WebhookCreate, limit: 10 }).catch(() => null);
+    const candidates = logs?.entries.filter(item =>
+      item.createdTimestamp >= observedAt - 5_000 && item.createdTimestamp <= Date.now() &&
+      auditWebhookChannelMatches(item.changes, channel.id));
+    const recent = candidates?.size === 1 ? candidates.first() : undefined;
+    if (!recent?.executorId || !recent.targetId) {
+      if (!this.isCooling(`webhook-unknown:${channel.id}`, 5000)) await this.alert(channel.guild, "Alteração em webhook", `Canal: <#${channel.id}> • executor não confirmado. Nenhuma remoção automática sem auditoria compatível.`, true);
+      return;
     }
-    if (recent?.actorId && this.isOwner(recent.actorId)) return;
-    await this.alert(channel.guild, "Alteração em webhook", `Canal: <#${channel.id}> • executor: ${recent?.actorId ? `<@${recent.actorId}>` : "não identificado"} • tipo: ${recent?.type ?? "desconhecido"}.`, true);
-    if (this.canAutomate() && recent?.type === AuditLogEvent.WebhookCreate && recent.targetId && recent.actorId && !this.isTrustedAdmin(recent.actorId)) {
-      const hooks = await channel.fetchWebhooks().catch(() => null);
-      const hook = hooks?.get(recent.targetId);
-      if (hook) await hook.delete("Gerais Shield Final: webhook não autorizado").catch(() => undefined);
-    }
+    if (!this.auditDeduper.accept(`${channel.guild.id}:${recent.id}`)) return;
+    const actorId = recent.executorId;
+    await this.alert(channel.guild, "Webhook criado", `Canal: <#${channel.id}> • executor: <@${actorId}>.`, true);
+    if (!this.canAutomate() || actorId === channel.guild.ownerId || actorId === this.client.user?.id || this.isTrustedAdmin(actorId)) return;
+    const hooks = await channel.fetchWebhooks().catch(() => null);
+    const hook = hooks?.get(recent.targetId);
+    if (!this.canAutomate() || !hook || hook.channelId !== channel.id) return;
+    const removed = await hook.delete("Gerais Shield Final: webhook não autorizado").then(() => true).catch(() => false);
+    await this.alert(channel.guild, removed ? "Webhook não autorizado removido" : "Falha ao remover webhook não autorizado", `Canal: <#${channel.id}> • webhook: \`${recent.targetId}\`.`, !removed);
   }
 
   async integrationsUpdate(guild: Guild): Promise<void> {
