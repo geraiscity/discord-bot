@@ -316,7 +316,7 @@ async function targetGuild(client: Client): Promise<Guild | null> {
 
 function shouldSendGeneral(event: RobloxBridgeEvent): boolean {
   if (process.env.ROBLOX_LOG_VERBOSE === "true") return severityRank(event.severity) < severityRank("suspicious");
-  if (event.event === "player.death" || event.category === "staff") return true;
+  if (["player.join", "player.leave", "player.death"].includes(event.event) || event.category === "staff") return true;
   if (event.category === "system" && severityRank(event.severity) <= severityRank("warning")) return true;
   return false;
 }
@@ -329,20 +329,22 @@ function shouldSendSecurity(event: RobloxBridgeEvent): boolean {
 
 async function dispatch(client: Client, event: RobloxBridgeEvent): Promise<void> {
   const guild = await targetGuild(client);
-  if (!guild) return;
-  const generalId = process.env.GERAIS_LOG_CHANNEL_ID?.trim() || process.env.ROBLOX_LOG_CHANNEL_ID?.trim();
+  if (!guild) throw new Error("Servidor Discord do Roblox Bridge indisponível.");
+  const generalId = process.env.ROBLOX_LOG_CHANNEL_ID?.trim() || process.env.GERAIS_LOG_CHANNEL_ID?.trim();
   const securityId = process.env.SECURITY_ALERT_CHANNEL_ID?.trim() || process.env.SECURITY_LOG_CHANNEL_ID?.trim();
   if (!shouldSendSecurity(event) && !shouldSendGeneral(event)) return;
   const embed = buildEventEmbed(event);
 
   if (shouldSendSecurity(event)) {
     const channel = await resolveTextChannel(client, guild, securityId);
-    if (channel) await channel.send({ embeds: [embed], allowedMentions: { parse: [] } }).catch(() => undefined);
+    if (!channel) throw new Error("Canal privado de segurança Roblox indisponível.");
+    await channel.send({ embeds: [embed], allowedMentions: { parse: [] } });
     return;
   }
   if (shouldSendGeneral(event)) {
     const channel = await resolveTextChannel(client, guild, generalId);
-    if (channel) await channel.send({ embeds: [embed], allowedMentions: { parse: [] } }).catch(() => undefined);
+    if (!channel) throw new Error("Canal privado de logs Roblox indisponível.");
+    await channel.send({ embeds: [embed], allowedMentions: { parse: [] } });
   }
 }
 
