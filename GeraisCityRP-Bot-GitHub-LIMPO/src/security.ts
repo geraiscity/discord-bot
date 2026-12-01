@@ -586,7 +586,7 @@ export class GeraisShield {
       )
       .setFooter({ text: `Evento ${eventId} • auditoria privada` })
       .setTimestamp(observedAt);
-    let budget = 1800;
+    let budget = 2400;
     for (const field of presentation.fields ?? []) {
       const name = field.name.slice(0, 256);
       const value = field.value.slice(0, Math.min(1024, budget - name.length));
@@ -1277,6 +1277,8 @@ export class GeraisShield {
       evidence: value => { evidence = value; },
       matches: changes => auditRoleDeltaMatches(changes, [...added.keys()], [...removed.keys()]),
     });
+    const grantedPermissions = newMember.permissions.bitfield & ~oldMember.permissions.bitfield;
+    const removedPermissions = oldMember.permissions.bitfield & ~newMember.permissions.bitfield;
     const actor = await this.actorLabel(actorId);
     const formatRoles = (roles: typeof added) => roles.map(role => `${role.name} (\`${role.id}\`)`).join("\n").slice(0, 600) || "Nenhum";
     const logDetails = `Membro: ${newMember.user.tag} (\`${newMember.id}\`)\nResponsável: ${actor}`;
@@ -1304,9 +1306,9 @@ export class GeraisShield {
       fields: [
         { name: `Cargos adicionados (${added.size})`, value: formatRoles(added) },
         { name: `Cargos removidos (${removed.size})`, value: formatRoles(removed) },
-        { name: "Permissões gerais adquiridas", value: permissionNames(newMember.permissions.bitfield & ~oldMember.permissions.bitfield) },
-        { name: "Permissões gerais perdidas", value: permissionNames(oldMember.permissions.bitfield & ~newMember.permissions.bitfield) },
-        { name: "Resultado da proteção", value: result },
+        { name: "Resultado da proteção", value: result.slice(0, 500) },
+        { name: "Permissões gerais adquiridas", value: permissionNames(grantedPermissions).slice(0, 500) },
+        { name: "Permissões gerais perdidas", value: permissionNames(removedPermissions).slice(0, 500) },
       ],
     });
   }
