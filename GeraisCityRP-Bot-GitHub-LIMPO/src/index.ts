@@ -43,6 +43,7 @@ import { getMediaPromoInfo, type MediaPromoKind } from "./media-promo-utils.js";
 import { commandDefinitions, commandPermissions } from "./commands.js";
 import { syncBotCommands, type RegisteredGlobalCommand } from "./command-sync.js";
 import { colorFromOption, config } from "./config.js";
+import { checkConfiguration } from "./config-check.js";
 import { buildTicketTopic, parseTicketTopic, type TicketMeta } from "./ticket-meta.js";
 import {
   MAX_ANNOUNCEMENT_IMAGE_BYTES,
@@ -110,6 +111,14 @@ const ticketTypes: Array<{
     description: "Fale sobre oportunidades de parceria.",
   },
 ];
+
+const configIssues = checkConfiguration(process.env);
+for (const issue of configIssues) {
+  const report = `[CONFIG] ${issue.key}: ${issue.message}`;
+  if (issue.level === "error") console.error(report);
+  else console.warn(report);
+}
+if (configIssues.some(issue => issue.level === "error")) throw new Error("Configuração inválida; inicialização interrompida para proteger o servidor.");
 
 const client = new Client({
   intents: [
