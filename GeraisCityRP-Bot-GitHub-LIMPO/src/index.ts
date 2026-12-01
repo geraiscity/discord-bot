@@ -548,8 +548,8 @@ async function buildTicketTranscript(channel: TextChannel, maxMessages = 5_000):
   return { transcript: Buffer.from(lines.join("\n"), "utf8"), latestId };
 }
 
-async function privateGeneralLogChannel(guild: NonNullable<Interaction["guild"]>): Promise<TextChannel | null> {
-  const id = process.env.GERAIS_LOG_CHANNEL_ID?.trim() || process.env.TICKET_LOG_CHANNEL_ID?.trim();
+async function privateGeneralLogChannel(guild: NonNullable<Interaction["guild"]>, specificId?: string): Promise<TextChannel | null> {
+  const id = specificId || process.env.GERAIS_LOG_CHANNEL_ID?.trim() || process.env.TICKET_LOG_CHANNEL_ID?.trim();
   if (!id) return null;
   const channel = await guild.channels.fetch(id).catch(() => null);
   if (channel?.type !== ChannelType.GuildText || channel.permissionsFor(guild.roles.everyone)?.has(PermissionFlagsBits.ViewChannel) !== false) return null;
@@ -597,8 +597,8 @@ async function sendTicketLog(
   }
 }
 
-async function sendGeneralLog(guild: NonNullable<Interaction["guild"]>, options: MessageCreateOptions): Promise<boolean> {
-  const log = await privateGeneralLogChannel(guild);
+async function sendGeneralLog(guild: NonNullable<Interaction["guild"]>, options: MessageCreateOptions, specificId?: string): Promise<boolean> {
+  const log = await privateGeneralLogChannel(guild, specificId);
   if (!log) {
     console.warn("[LOGS] Canal geral privado indisponível:", guild.id);
     return false;
@@ -726,6 +726,9 @@ async function archiveAndCloseTicket(channel: TextChannel, actorId: string): Pro
         { name: "Titular", value: ownerLabel, inline: true },
         { name: "Fechado por", value: actorLabel, inline: true },
         { name: "Atendente", value: attendantLabel, inline: true },
+        { name: "Abertura", value: `<t:${Math.floor(channel.createdTimestamp / 1000)}:F>`, inline: true },
+        { name: "Duração até a exportação", value: `${Math.max(0, Math.floor((Date.now() - channel.createdTimestamp) / 60000))} minuto(s)`, inline: true },
+        { name: "Convidados cadastrados", value: String(meta.addedUserIds.length), inline: true },
       )
       .setTimestamp()],
     files: [transcriptFile],
@@ -1673,7 +1676,7 @@ async function handleInteraction(interaction: Interaction) {
       await sendGeneralLog(guild, {
         embeds: [new EmbedBuilder().setColor(0xfee75c).setTitle("⭐ Avaliação de atendimento").setDescription(`${interaction.user.tag} (\`${interaction.user.id}\`) avaliou o ticket \`${ticketId}\` com **${numericRating}/5**.`).setTimestamp()],
         allowedMentions: { parse: [] },
-      });
+      }, process.env.AUDIT_RATINGS_CHANNEL_ID?.trim());
       await interaction.followUp({ content: "Obrigado pela avaliação! ❤️" });
     });
     return;
@@ -1763,6 +1766,9 @@ async function handleInteraction(interaction: Interaction) {
 client.once(Events.ClientReady, async (readyClient) => {
   try {
     await shield.initialize();
+    for (const guild of readyClient.guilds.cache.values()) {
+      if (shield.isTargetGuild(guild.id)) void shield.systemLog(guild, "Bot inicializado", `Bot: ${readyClient.user.tag} (\`${readyClient.user.id}\`)\nConexão Discord pronta.`, false).catch(error => console.error("[AUDITORIA] Inicialização:", error));
+    }
     const rest = new REST({ version: "10" }).setToken(config.token);
     const applicationId = readyClient.user.id;
     const configuredGuildId = config.guildId;
@@ -1849,6 +1855,9 @@ client.on(Events.GuildRoleCreate, (role) => {
 client.on(Events.GuildRoleDelete, (role) => {
   void shield.destructiveAction(role.guild, AuditLogEvent.RoleDelete, role.id, "exclusão de cargo", role.name)
     .catch((error) => console.error("Gerais Shield Final/exclusão de cargo:", error));
+});
+client.on(Events.GuildBanRemove, (ban) => {
+  void shield.banRemoved(ban.guild, ban.user.id, ban.user.tag).catch(error => console.error("[AUDITORIA] Desbanimento:", error));
 });
 client.on(Events.GuildBanAdd, (ban) => {
   void shield.destructiveAction(ban.guild, AuditLogEvent.MemberBanAdd, ban.user.id, "banimento", ban.user.tag)
@@ -1939,6 +1948,12 @@ client.on("shardDisconnect", (event, id) => {
   console.error(
     `[DISCORD] ❌ Shard ${id} desconectado. Código: ${event.code} | Motivo: ${event.reason || "sem motivo"}`
   );
+});
+
+client.on("shardResume", (id, replayedEvents) => {
+  for (const guild of client.guilds.cache.values()) {
+    if (guild.shardId === id && shield.isTargetGuild(guild.id)) void shield.systemLog(guild, "Conexão Discord retomada", `Shard: ${id}\nEventos reproduzidos: ${replayedEvents}`).catch(error => console.error("[AUDITORIA] Reconexão:", error));
+  }
 });
 
 client.on("shardError", (error, id) => {
