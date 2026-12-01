@@ -56,7 +56,7 @@ import {
 } from "./announcement-utils.js";
 import { completeOAuthVerification, handleVerificationButton } from "./verification.js";
 import { oauthVerificationConfigured, registerVerificationOAuthRoutes } from "./verification-oauth.js";
-import { cachedPersistenceMode, closePersistence, persistenceMode, recordTicketEvent, recordTicketRating } from "./persistence.js";
+import { cachedPersistenceMode, closePersistence, persistenceMode, startPersistenceRecovery, persistenceQueueStats, recordTicketEvent, recordTicketRating } from "./persistence.js";
 import { buildAdminPanel, buildAdminSecurityConfigPanel, type AdminSection } from "./admin-panel.js";
 import { getRobloxBridgeStats, registerRobloxBridgeRoutes, robloxBridgeConfigured } from "./roblox-bridge.js";
 import {
@@ -1984,6 +1984,7 @@ registerVerificationOAuthRoutes(
 );
 
 registerRobloxBridgeRoutes(app, client);
+startPersistenceRecovery();
 
 async function respondHealth(
   _req: express.Request,
@@ -2000,6 +2001,7 @@ async function respondHealth(
     uptimeSeconds: Math.floor((Date.now() - startedAt) / 1000),
     discordPingMs: connected ? client.ws.ping : null,
     persistence: storage,
+    persistenceQueue: persistenceQueueStats(),
     emailVerification: oauthVerificationConfigured()
       ? "oauth2"
       : "discord_native",
@@ -2033,7 +2035,7 @@ async function shutdown(signal: string): Promise<void> {
   client.destroy();
   const deadline = setTimeout(() => process.exit(1), 25_000);
   deadline.unref();
-  try { await closePersistence(); } finally { clearTimeout(deadline); }
+  try { await shield.flushState(); await closePersistence(); } finally { clearTimeout(deadline); }
   process.exit(0);
 }
 
