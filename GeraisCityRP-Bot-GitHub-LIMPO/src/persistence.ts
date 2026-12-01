@@ -1,4 +1,6 @@
 import pg, { type Pool as PgPool } from "pg";
+import { resolve } from "node:path";
+import { PersistenceOutbox, type OutboxKind, type OutboxEntry } from "./persistence-outbox.js";
 
 const { Pool } = pg;
 
@@ -9,6 +11,12 @@ let initPromise: Promise<PgPool | null> | null = null;
 let lastDatabaseErrorAt = 0;
 let closing = false;
 let lastPoolWarningAt = 0;
+const outbox = new PersistenceOutbox(resolve(process.env.PERSISTENCE_OUTBOX_DIR || ".data/persistence-outbox"));
+let flushPromise: Promise<void> | null = null;
+let retryTimer: NodeJS.Timeout | null = null;
+let rejectedWrites = 0;
+let lastWriteWarning = 0;
+let databaseHealthy = false;
 
 function databaseUrl(): string {
   return process.env.DATABASE_URL?.trim() ?? "";
@@ -119,12 +127,23 @@ async function initializePool(): Promise<PgPool | null> {
         on gerais_roblox_events (guild_id, created_at desc);
       create index if not exists gerais_roblox_events_user_idx
         on gerais_roblox_events (guild_id, user_id, created_at desc);
+      alter table gerais_ticket_events add column if not exists event_id text;
+      create unique index if not exists gerais_ticket_events_event_id_idx on gerais_ticket_events (event_id);
+      alter table gerais_verification_events add column if not exists event_id text;
+      create unique index if not exists gerais_verification_events_event_id_idx on gerais_verification_events (event_id);
+      create table if not exists gerais_audit_events (
+        id text primary key, guild_id text not null, category text not null,
+        title text not null, payload jsonb not null, created_at bigint not null
+      );
+      create index if not exists gerais_audit_events_guild_created_idx on gerais_audit_events (guild_id, created_at desc);
     `);
     if (closing) { await candidate.end(); return null; }
     pool = candidate;
+    databaseHealthy = true;
     console.log("Persistência PostgreSQL do Gerais Bot conectada.");
     return pool;
   } catch (error) {
+    databaseHealthy = false;
     lastDatabaseErrorAt = Date.now();
     console.error("PostgreSQL indisponível; usando arquivos locais como fallback:", error);
     await candidate.end().catch(() => undefined);
@@ -145,11 +164,90 @@ async function getPool(): Promise<PgPool | null> {
 
 /** Health checks não iniciam conexão nem aguardam PostgreSQL. */
 export function cachedPersistenceMode(): PersistenceMode {
-  return pool ? "postgresql" : "arquivo";
+  return pool && databaseHealthy ? "postgresql" : "arquivo";
 }
 
 export async function persistenceMode(): Promise<PersistenceMode> {
-  return (await getPool()) ? "postgresql" : "arquivo";
+  await getPool();
+  return cachedPersistenceMode();
+}
+
+const INSERTS: Record<OutboxKind, string> = {
+  incident: `insert into gerais_security_incidents (id,guild_id,created_at,title,details,urgent)
+    values ($1,$2,$3,$4,$5,$6) on conflict (id) do nothing`,
+  ticket: `insert into gerais_ticket_events (guild_id,channel_id,owner_id,actor_id,action,payload,created_at,event_id)
+    values ($1,$2,$3,$4,$5,$6::jsonb,to_timestamp($7::double precision / 1000),$8) on conflict (event_id) do nothing`,
+  rating: `insert into gerais_ticket_ratings (guild_id,ticket_id,user_id,rating,created_at)
+    values ($1,$2,$3,$4,to_timestamp($5::double precision / 1000)) on conflict (ticket_id,user_id) do nothing`,
+  verification: `insert into gerais_verification_events (guild_id,user_id,approved,method,account_age_days,email_verified,reason,created_at,event_id)
+    values ($1,$2,$3,$4,$5,$6,$7,to_timestamp($8::double precision / 1000),$9) on conflict (event_id) do nothing`,
+  roblox: `insert into gerais_roblox_events (id,guild_id,event_type,category,severity,user_id,username,job_id,payload,created_at)
+    values ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10) on conflict (id) do nothing`,
+  audit: `insert into gerais_audit_events (id,guild_id,category,title,payload,created_at)
+    values ($1,$2,$3,$4,$5::jsonb,$6) on conflict (id) do nothing`,
+};
+
+async function insertEntry(db: PgPool, entry: OutboxEntry): Promise<void> {
+  const args = [...entry.args];
+  if (entry.kind === "ticket" || entry.kind === "verification") args.push(entry.createdAt, entry.id);
+  else if (entry.kind === "rating") args.push(entry.createdAt);
+  await db.query(INSERTS[entry.kind], args);
+}
+
+export function flushPersistence(): Promise<void> {
+  if (closing) return Promise.resolve();
+  if (flushPromise) return flushPromise;
+  flushPromise = (async () => {
+    if (!databaseUrl()) return;
+    const db = await getPool();
+    if (!db) return;
+    for (const { name, entry } of await outbox.batch(50)) {
+      await insertEntry(db, entry);
+      await outbox.acknowledge(name);
+    }
+    databaseHealthy = true;
+  })().catch(error => {
+    databaseHealthy = false;
+    if (Date.now() - lastPoolWarningAt >= 30_000) {
+      lastPoolWarningAt = Date.now();
+      console.error("[PERSISTÊNCIA] Recuperação pausada; registros locais preservados:", error instanceof Error ? error.name : "erro");
+    }
+  }).finally(() => { flushPromise = null; });
+  return flushPromise;
+}
+
+export function startPersistenceRecovery(): void {
+  if (retryTimer || closing) return;
+  retryTimer = setInterval(() => { void flushPersistence(); }, 15_000);
+  retryTimer.unref();
+  void flushPersistence();
+}
+
+export function persistenceQueueStats() {
+  return { ...outbox.stats(), rejectedWrites, databaseHealthy };
+}
+
+async function durableWrite(kind: OutboxKind, args: unknown[]): Promise<boolean> {
+  let saved = false;
+  if (!closing) {
+    try { saved = await outbox.enqueue(kind, args); }
+    catch { /* Não confirmar uma gravação local que falhou. */ }
+  }
+  if (!saved) {
+    rejectedWrites++;
+    if (Date.now() - lastWriteWarning >= 30_000) {
+      lastWriteWarning = Date.now();
+      console.error("[PERSISTÊNCIA] Registro não armazenado: fila local cheia ou indisponível.", kind);
+    }
+    return false;
+  }
+  startPersistenceRecovery();
+  void flushPersistence();
+  return true;
+}
+
+export async function recordAuditEvent(input: { id: string; guildId: string; category: string; title: string; payload: unknown; createdAt: number }): Promise<boolean> {
+  return durableWrite("audit", [input.id, input.guildId, input.category, input.title, JSON.stringify(input.payload), input.createdAt]);
 }
 
 export async function loadStateFromDatabase<T>(key: string): Promise<T | null> {
@@ -194,14 +292,7 @@ export interface PersistedSecurityIncident {
 }
 
 export async function persistSecurityIncident(incident: PersistedSecurityIncident): Promise<void> {
-  const db = await getPool();
-  if (!db) return;
-  await db.query(
-    `insert into gerais_security_incidents (id, guild_id, created_at, title, details, urgent)
-     values ($1, $2, $3, $4, $5, $6)
-     on conflict (id) do nothing`,
-    [incident.id, incident.guildId, incident.createdAt, incident.title, incident.details, incident.urgent],
-  ).catch((error) => console.error("Falha ao persistir incidente:", error));
+  await durableWrite("incident", [incident.id, incident.guildId, incident.createdAt, incident.title, incident.details, incident.urgent]);
 }
 
 export async function loadRecentSecurityIncidents(guildId: string, limit = 200): Promise<PersistedSecurityIncident[]> {
@@ -247,13 +338,7 @@ export interface TicketEventInput {
 }
 
 export async function recordTicketEvent(event: TicketEventInput): Promise<void> {
-  const db = await getPool();
-  if (!db) return;
-  await db.query(
-    `insert into gerais_ticket_events (guild_id, channel_id, owner_id, actor_id, action, payload)
-     values ($1, $2, $3, $4, $5, $6::jsonb)`,
-    [event.guildId, event.channelId, event.ownerId ?? null, event.actorId ?? null, event.action, JSON.stringify(event.payload ?? {})],
-  ).catch((error) => console.error("Falha ao persistir evento de ticket:", error));
+  await durableWrite("ticket", [event.guildId, event.channelId, event.ownerId ?? null, event.actorId ?? null, event.action, JSON.stringify(event.payload ?? {})]);
 }
 
 export async function recordTicketRating(input: {
@@ -263,20 +348,7 @@ export async function recordTicketRating(input: {
   rating: number;
 }): Promise<boolean> {
   if (!Number.isInteger(input.rating) || input.rating < 1 || input.rating > 5) return false;
-  const db = await getPool();
-  if (!db) return false;
-  try {
-    await db.query(
-      `insert into gerais_ticket_ratings (guild_id, ticket_id, user_id, rating)
-       values ($1, $2, $3, $4)
-       on conflict (ticket_id, user_id) do nothing`,
-      [input.guildId, input.ticketId, input.userId, input.rating],
-    );
-    return true;
-  } catch (error) {
-    console.error("Falha ao persistir avaliação de ticket:", error);
-    return false;
-  }
+  return durableWrite("rating", [input.guildId, input.ticketId, input.userId, input.rating]);
 }
 
 export async function recordVerificationEvent(input: {
@@ -288,14 +360,7 @@ export async function recordVerificationEvent(input: {
   emailVerified?: boolean | null;
   reason?: string;
 }): Promise<void> {
-  const db = await getPool();
-  if (!db) return;
-  await db.query(
-    `insert into gerais_verification_events
-       (guild_id, user_id, approved, method, account_age_days, email_verified, reason)
-     values ($1, $2, $3, $4, $5, $6, $7)`,
-    [input.guildId, input.userId, input.approved, input.method, input.accountAgeDays ?? null, input.emailVerified ?? null, input.reason ?? null],
-  ).catch((error) => console.error("Falha ao persistir evento de verificação:", error));
+  await durableWrite("verification", [input.guildId, input.userId, input.approved, input.method, input.accountAgeDays ?? null, input.emailVerified ?? null, input.reason ?? null]);
 }
 
 
@@ -313,26 +378,11 @@ export interface RobloxEventInput {
 }
 
 export async function recordRobloxEvent(event: RobloxEventInput): Promise<void> {
-  const db = await getPool();
-  if (!db) return;
-  await db.query(
-    `insert into gerais_roblox_events
-       (id, guild_id, event_type, category, severity, user_id, username, job_id, payload, created_at)
-     values ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10)
-     on conflict (id) do nothing`,
-    [
-      event.id,
-      event.guildId,
-      event.eventType,
-      event.category,
-      event.severity,
-      event.userId ?? null,
-      event.username ?? null,
-      event.jobId ?? null,
-      JSON.stringify(event.payload ?? {}),
-      event.createdAt,
-    ],
-  ).catch((error) => console.error("Falha ao persistir evento Roblox:", error));
+  if (!await durableWrite("roblox", [
+    event.id, event.guildId, event.eventType, event.category, event.severity,
+    event.userId ?? null, event.username ?? null, event.jobId ?? null,
+    JSON.stringify(event.payload ?? {}), event.createdAt,
+  ])) throw new Error("Evento Roblox não armazenado.");
 }
 
 export async function saveSnapshotToDatabase(guildId: string, createdAt: number, snapshot: unknown): Promise<void> {
@@ -374,6 +424,10 @@ export async function loadLatestSnapshotFromDatabase<T>(guildId: string): Promis
 
 export async function closePersistence(): Promise<void> {
   closing = true;
+  if (retryTimer) clearInterval(retryTimer);
+  retryTimer = null;
+  await outbox.waitForWrites();
+  await flushPromise?.catch(() => undefined);
   await initPromise?.catch(() => null);
   if (!pool) return;
   const current = pool;
