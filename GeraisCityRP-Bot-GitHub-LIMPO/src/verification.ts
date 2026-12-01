@@ -26,7 +26,10 @@ const DANGEROUS_ROLE_PERMISSIONS =
   PermissionFlagsBits.BanMembers |
   PermissionFlagsBits.KickMembers |
   PermissionFlagsBits.ModerateMembers |
-  PermissionFlagsBits.ManageWebhooks;
+  PermissionFlagsBits.ManageWebhooks |
+  PermissionFlagsBits.ManageMessages |
+  PermissionFlagsBits.MentionEveryone |
+  PermissionFlagsBits.ViewAuditLog;
 
 function numberEnv(name: string, fallback: number, min: number, max: number): number {
   const value = Number(process.env[name]);
@@ -156,9 +159,11 @@ export function evaluateVerification(member: GuildMember, options?: { skipNative
 async function verificationRoleForMember(member: GuildMember): Promise<{ role: Role | null; error: string | null }> {
   const config = await loadVerificationConfig();
   if (!config?.enabled || config.guildId !== member.guild.id) return { role: null, error: "A verificação automática está desativada ou não configurada." };
-  const role = await member.guild.roles.fetch(config.roleId).catch(() => null);
+  const role = await member.guild.roles.fetch(config.roleId, { force: true }).catch(() => null);
   if (!role) return { role: null, error: "O cargo de verificação configurado não existe mais. Avise a administração." };
-  if ((role.permissions.bitfield & DANGEROUS_ROLE_PERMISSIONS) !== 0n) return { role: null, error: "O cargo configurado possui permissões administrativas e foi bloqueado por segurança." };
+  const staffIds = (process.env.MODERATION_ROLE_IDS ?? process.env.MODERATION_ROLE_ID ?? "").split(",").map(id => id.trim());
+  const staffNames = (process.env.MODERATION_ROLE_NAMES ?? "").split(",").map(name => name.trim().toLowerCase());
+  if (role.id === member.guild.id || role.managed || staffIds.includes(role.id) || staffNames.includes(role.name.toLowerCase()) || (role.permissions.bitfield & DANGEROUS_ROLE_PERMISSIONS) !== 0n) return { role: null, error: "O cargo configurado possui permissões administrativas e foi bloqueado por segurança." };
   if (!role.editable || !member.manageable) return { role: null, error: "O bot não consegue entregar o cargo de verificação. Coloque o cargo do bot acima do cargo verificado." };
   return { role, error: null };
 }
@@ -182,15 +187,16 @@ export async function handleVerificationButton(interaction: ButtonInteraction): 
     return;
   }
 
+  await interaction.deferReply({ ephemeral: true });
   const config = await loadVerificationConfig();
-  if (!config?.enabled || config.guildId !== interaction.guild.id) {
-    await interaction.reply({ content: "A verificação automática está desativada ou ainda não foi configurada.", ephemeral: true });
+  if (!config?.enabled || config.guildId !== interaction.guild.id || config.channelId !== interaction.channelId || interaction.message.author.id !== interaction.client.user?.id) {
+    await interaction.editReply({ content: "A verificação automática está desativada ou ainda não foi configurada." });
     return;
   }
 
-  const member = await interaction.guild.members.fetch(interaction.user.id).catch(() => null);
+  const member = await interaction.guild.members.fetch({ user: interaction.user.id, force: true }).catch(() => null);
   if (!member) {
-    await interaction.reply({ content: "Não consegui carregar seu perfil no servidor. Tente novamente em alguns segundos.", ephemeral: true });
+    await interaction.editReply({ content: "Não consegui carregar seu perfil no servidor. Tente novamente em alguns segundos." });
     return;
   }
 
@@ -205,9 +211,8 @@ export async function handleVerificationButton(interaction: ButtonInteraction): 
       accountAgeDays: decision.accountAgeDays,
       reason: decision.reason,
     });
-    await interaction.reply({
-      ephemeral: true,
-      embeds: [
+    await interaction.editReply({
+            embeds: [
         new EmbedBuilder()
           .setColor(0xed4245)
           .setTitle("❌ Verificação não concluída")
@@ -228,9 +233,8 @@ export async function handleVerificationButton(interaction: ButtonInteraction): 
         .setEmoji("🔐")
         .setURL(url),
     );
-    await interaction.reply({
-      ephemeral: true,
-      embeds: [new EmbedBuilder()
+    await interaction.editReply({
+            embeds: [new EmbedBuilder()
         .setColor(0x5865f2)
         .setTitle("🔐 Última etapa da verificação")
         .setDescription("Sua conta já passou pela checagem de idade e triagem. Clique abaixo para o Discord confirmar **a mesma conta** e se o e-mail dela está verificado.\n\n**Privacidade:** o bot não salva nem exibe seu endereço de e-mail; guarda apenas o resultado da verificação.")
@@ -242,13 +246,12 @@ export async function handleVerificationButton(interaction: ButtonInteraction): 
 
   const granted = await grantVerificationRole(member);
   if (!granted.ok || !granted.role) {
-    await interaction.reply({ content: granted.message, ephemeral: true });
+    await interaction.editReply({ content: granted.message });
     return;
   }
   void recordVerificationEvent({ guildId: interaction.guild.id, userId: interaction.user.id, approved: true, method: "native", accountAgeDays: decision.accountAgeDays });
-  await interaction.reply({
-    ephemeral: true,
-    embeds: [
+  await interaction.editReply({
+        embeds: [
       new EmbedBuilder()
         .setColor(0x57f287)
         .setTitle("✅ Verificação concluída!")
@@ -269,7 +272,7 @@ export async function completeOAuthVerification(
   if (!config?.enabled || config.guildId !== guildId) return { ok: false, message: "O painel de verificação não está mais ativo." };
   const guild = client.guilds.cache.get(guildId) ?? await client.guilds.fetch(guildId).catch(() => null);
   if (!guild) return { ok: false, message: "O servidor configurado não está disponível para o bot." };
-  const member = await guild.members.fetch(userId).catch(() => null);
+  const member = await guild.members.fetch({ user: userId, force: true }).catch(() => null);
   if (!member) return { ok: false, message: "Sua conta não foi encontrada dentro do servidor." };
   const decision = evaluateVerification(member, { skipNative: true });
   if (!decision.ok) {
