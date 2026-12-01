@@ -12,6 +12,38 @@ import { loadLatestSnapshotFromDatabase, saveSnapshotToDatabase } from "./persis
 const SNAPSHOT_FILE = resolve(process.env.SECURITY_SNAPSHOT_FILE || ".data/gerais-snapshot.json");
 const HISTORY_DIR = resolve(process.env.SECURITY_SNAPSHOT_HISTORY_DIR || ".data/gerais-snapshots");
 const MAX_HISTORY = 10;
+const busyGuilds = new Set<string>();
+interface RestoreJournal {
+  roles: Record<string, string>;
+  channels: Record<string, string>;
+  pending: string | null;
+}
+function journalPath(snapshot: GuildSnapshot): string {
+  return join(HISTORY_DIR, snapshot.guildId, `restore-${snapshot.createdAt}.json`);
+}
+async function readJournal(snapshot: GuildSnapshot): Promise<RestoreJournal> {
+  try {
+    const journal = JSON.parse(await readFile(journalPath(snapshot), "utf8")) as RestoreJournal;
+    if (!journal || !journal.roles || !journal.channels ||
+        (journal.pending !== null && typeof journal.pending !== "string")) throw new Error("Journal de restauração inválido.");
+    return journal;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    return { roles: {}, channels: {}, pending: null };
+  }
+}
+async function writeJournal(snapshot: GuildSnapshot, journal: RestoreJournal): Promise<void> {
+  const path = journalPath(snapshot);
+  await mkdir(dirname(path), { recursive: true });
+  await writeFile(path + ".tmp", JSON.stringify(journal), { mode: 0o600 });
+  await rename(path + ".tmp", path);
+}
+async function withGuildLock<T>(guild: Guild, action: () => Promise<T>): Promise<T> {
+  if (busyGuilds.has(guild.id)) throw new Error("Já existe um backup ou restauração em execução para este servidor.");
+  busyGuilds.add(guild.id);
+  try { return await action(); }
+  finally { busyGuilds.delete(guild.id); }
+}
 
 interface RoleSnapshot {
   id: string;
@@ -85,6 +117,10 @@ async function rotateHistory(guildId: string): Promise<void> {
 }
 
 export async function createGuildSnapshot(guild: Guild): Promise<GuildSnapshot> {
+  return withGuildLock(guild, () => createSnapshotUnlocked(guild));
+}
+
+async function createSnapshotUnlocked(guild: Guild): Promise<GuildSnapshot> {
   await guild.roles.fetch();
   await guild.channels.fetch();
   const snapshot: GuildSnapshot = {
@@ -111,7 +147,7 @@ export async function createGuildSnapshot(guild: Guild): Promise<GuildSnapshot> 
   };
 
   await mkdir(dirname(SNAPSHOT_FILE), { recursive: true });
-  const temp = `${SNAPSHOT_FILE}.${process.pid}.tmp`;
+  const temp = `${SNAPSHOT_FILE}.${guild.id}.${process.pid}.tmp`;
   await writeFile(temp, JSON.stringify(snapshot, null, 2), { mode: 0o600 });
   await rename(temp, SNAPSHOT_FILE);
 
@@ -124,22 +160,22 @@ export async function createGuildSnapshot(guild: Guild): Promise<GuildSnapshot> 
 }
 
 function normalizeSnapshot(parsed: GuildSnapshot | (Omit<GuildSnapshot, "version"> & { version: 2 }), guildId: string): GuildSnapshot | null {
-  if ((parsed.version !== 2 && parsed.version !== 3) || parsed.guildId !== guildId) return null;
+  if (!parsed || (parsed.version !== 2 && parsed.version !== 3) || parsed.guildId !== guildId || !Number.isSafeInteger(parsed.createdAt) || parsed.createdAt <= 0 || !Array.isArray(parsed.roles) || !Array.isArray(parsed.channels)) return null;
   return { ...parsed, version: 3 } as GuildSnapshot;
 }
 
 export async function loadGuildSnapshot(guildId: string): Promise<GuildSnapshot | null> {
   const fromDatabase = await loadLatestSnapshotFromDatabase<GuildSnapshot | (Omit<GuildSnapshot, "version"> & { version: 2 })>(guildId);
-  if (fromDatabase) {
-    const normalized = normalizeSnapshot(fromDatabase, guildId);
-    if (normalized) return normalized;
+  let latest = fromDatabase ? normalizeSnapshot(fromDatabase, guildId) : null;
+  const dir = join(HISTORY_DIR, guildId);
+  const history = (await readdir(dir).catch(() => [])).filter(name => /^snapshot-\d+\.json$/.test(name)).sort().reverse();
+  for (const path of [...history.map(name => join(dir, name)), SNAPSHOT_FILE]) {
+    try {
+      const parsed = normalizeSnapshot(JSON.parse(await readFile(path, "utf8")), guildId);
+      if (parsed && (!latest || parsed.createdAt > latest.createdAt)) latest = parsed;
+    } catch { /* tenta outras cópias disponíveis */ }
   }
-  try {
-    const parsed = JSON.parse(await readFile(SNAPSHOT_FILE, "utf8")) as GuildSnapshot | (Omit<GuildSnapshot, "version"> & { version: 2 });
-    return normalizeSnapshot(parsed, guildId);
-  } catch {
-    return null;
-  }
+  return latest;
 }
 
 function supportedChannelType(type: number): type is ChannelType {
@@ -160,14 +196,16 @@ export interface RestorePreview {
 }
 
 export async function previewGuildRestore(guild: Guild, snapshot: GuildSnapshot): Promise<RestorePreview> {
+  if (snapshot.guildId !== guild.id) throw new Error("Snapshot de outro servidor.");
+  const journal = await readJournal(snapshot);
   await guild.roles.fetch();
   await guild.channels.fetch();
   return {
     missingRoles: snapshot.roles
-      .filter((role) => !guild.roles.cache.has(role.id))
+      .filter((role) => !guild.roles.cache.has(role.id) && !guild.roles.cache.has(journal.roles[role.id] ?? ""))
       .map((role) => ({ id: role.id, name: role.name })),
     missingChannels: snapshot.channels
-      .filter((channel) => !guild.channels.cache.has(channel.id) && supportedChannelType(channel.type))
+      .filter((channel) => !guild.channels.cache.has(channel.id) && !guild.channels.cache.has(journal.channels[channel.id] ?? "") && supportedChannelType(channel.type))
       .map((channel) => ({ id: channel.id, name: channel.name, type: channel.type })),
     unsupportedChannels: snapshot.channels.filter((channel) => !guild.channels.cache.has(channel.id) && !supportedChannelType(channel.type)).length,
   };
@@ -180,6 +218,12 @@ export interface RestoreReport {
 }
 
 export async function restoreGuildSnapshot(guild: Guild, snapshot: GuildSnapshot): Promise<RestoreReport> {
+  if (snapshot.guildId !== guild.id) throw new Error("Snapshot de outro servidor.");
+  return withGuildLock(guild, () => restoreSnapshotUnlocked(guild, snapshot));
+}
+async function restoreSnapshotUnlocked(guild: Guild, snapshot: GuildSnapshot): Promise<RestoreReport> {
+  const journal = await readJournal(snapshot);
+  if (journal.pending) throw new Error("Uma criação anterior ficou sem confirmação. Revise o item no Discord antes de repetir a restauração.");
   const roleMap = new Map<string, string>();
   roleMap.set(guild.id, guild.id);
   let rolesCreated = 0;
@@ -190,11 +234,13 @@ export async function restoreGuildSnapshot(guild: Guild, snapshot: GuildSnapshot
   await guild.channels.fetch();
 
   for (const saved of snapshot.roles) {
-    const existing = guild.roles.cache.get(saved.id);
+    const existing = guild.roles.cache.get(saved.id) ?? guild.roles.cache.get(journal.roles[saved.id] ?? "");
     if (existing) {
       roleMap.set(saved.id, existing.id);
       continue;
     }
+    journal.pending = `role:${saved.id}`;
+    await writeJournal(snapshot, journal);
     const created = await guild.roles.create({
       name: saved.name,
       color: saved.color,
@@ -203,17 +249,27 @@ export async function restoreGuildSnapshot(guild: Guild, snapshot: GuildSnapshot
       mentionable: saved.mentionable,
       reason: "Gerais Shield Final: restauração de snapshot",
     }).catch(() => null);
-    if (!created) { skipped++; continue; }
+    if (!created) throw new Error(`Não foi possível confirmar a criação do cargo ${saved.name}; restauração pausada para evitar duplicatas.`);
+    journal.roles[saved.id] = created.id;
+    journal.pending = null;
+    await writeJournal(snapshot, journal);
     roleMap.set(saved.id, created.id);
     rolesCreated++;
   }
 
   const channelMap = new Map<string, string>();
-  for (const saved of snapshot.channels) if (guild.channels.cache.has(saved.id)) channelMap.set(saved.id, saved.id);
+  for (const saved of snapshot.channels) {
+    const existing = guild.channels.cache.get(saved.id) ?? guild.channels.cache.get(journal.channels[saved.id] ?? "");
+    if (existing) channelMap.set(saved.id, existing.id);
+  }
 
   const createOne = async (saved: ChannelSnapshot) => {
-    if (channelMap.has(saved.id) || !supportedChannelType(saved.type)) return;
+    if (channelMap.has(saved.id)) return;
+    if (!supportedChannelType(saved.type)) { skipped++; return; }
     const parent = saved.parentId ? channelMap.get(saved.parentId) ?? guild.channels.cache.get(saved.parentId)?.id : undefined;
+    if (saved.parentId && !parent) { skipped++; return; }
+    // Não recriar canal sem uma ACL completa: um cargo ausente pode representar uma negação importante.
+    if (saved.permissionOverwrites.some(o => o.type === OverwriteType.Role && !roleMap.has(o.id) && !guild.roles.cache.has(o.id))) { skipped++; return; }
     const overwrites = saved.permissionOverwrites.map((overwrite) => ({
       id: roleMap.get(overwrite.id) ?? overwrite.id,
       type: overwrite.type === OverwriteType.Member ? OverwriteType.Member : OverwriteType.Role,
@@ -232,8 +288,13 @@ export async function restoreGuildSnapshot(guild: Guild, snapshot: GuildSnapshot
       options.nsfw = saved.nsfw ?? false;
       options.rateLimitPerUser = saved.rateLimitPerUser ?? 0;
     }
+    journal.pending = `channel:${saved.id}`;
+    await writeJournal(snapshot, journal);
     const created = await guild.channels.create(options as never).catch(() => null);
-    if (!created) { skipped++; return; }
+    if (!created) throw new Error(`Não foi possível confirmar a criação do canal ${saved.name}; restauração pausada para evitar duplicatas.`);
+    journal.channels[saved.id] = created.id;
+    journal.pending = null;
+    await writeJournal(snapshot, journal);
     channelMap.set(saved.id, created.id);
     channelsCreated++;
   };
