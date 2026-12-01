@@ -278,6 +278,10 @@ async function resolveTextChannel(client: Client, guild: Guild, id: string | und
   if (!id) return null;
   const channel = await guild.channels.fetch(id).catch(() => null);
   if (channel?.type !== ChannelType.GuildText) return null;
+  if (channel.permissionsFor(guild.roles.everyone)?.has(PermissionFlagsBits.ViewChannel) !== false) {
+    console.warn(`[ROBLOX] Canal de logs ${id} sem privacidade confirmada; envio recusado.`);
+    return null;
+  }
   const me = guild.members.me;
   const permissions = me ? channel.permissionsFor(me) : null;
   if (!permissions?.has(PermissionFlagsBits.ViewChannel) || !permissions.has(PermissionFlagsBits.SendMessages) || !permissions.has(PermissionFlagsBits.EmbedLinks)) return null;
