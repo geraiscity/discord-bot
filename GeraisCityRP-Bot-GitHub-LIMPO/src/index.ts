@@ -1713,7 +1713,10 @@ client.once(Events.ClientReady, async (readyClient) => {
       api: {
         replaceGuild: async (guildId, commands) => {
           await rest.put(Routes.applicationGuildCommands(applicationId, guildId), {
-            body: commands,
+            body: commands.map(command => {
+              const { contexts: _contexts, ...guildCommand } = command as typeof command & { contexts?: number[] };
+              return guildCommand;
+            }),
           });
         },
         replaceGlobal: async (commands) => {
