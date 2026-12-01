@@ -17,6 +17,8 @@ import {
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import {
+  AuditEntryDeduper,
+  auditRoleDeltaMatches,
   detectSensitiveContent,
   isPrivilegedPermissionChange,
   isProtectedChannel,
@@ -156,7 +158,8 @@ export class GeraisShield {
   private readonly destructive = new SlidingCounter(30_000);
   private readonly creations = new SlidingCounter(30_000);
   private readonly cooldown = new Map<string, number>();
-  private readonly contained = new Set<string>();
+  private readonly containmentInProgress = new Set<string>();
+  private readonly auditDeduper = new AuditEntryDeduper();
   private pendingLockdown = false;
   private readonly observedPrivateChannels = new Set<string>();
   private readonly allowedBotIds = new Set(securityEnvironment.allowedBotIds);
@@ -175,7 +178,7 @@ export class GeraisShield {
   isActive(guildId: string): boolean { return Boolean(securityEnvironment.ownerId && this.enabled && this.isTargetGuild(guildId)); }
   isAllowedBot(userId: string): boolean { return userId === this.client.user?.id || this.allowedBotIds.has(userId); }
   isTrustedAdmin(userId: string): boolean { return this.isOwner(userId) || this.trustedAdminIds.has(userId); }
-  private canAutomate(): boolean { return this.mode === "proteger" && !this.safeMode; }
+  private canAutomate(): boolean { return this.enabled && this.mode === "proteger" && !this.safeMode; }
 
 
   panelState() {
@@ -233,7 +236,7 @@ export class GeraisShield {
             { name: "Anti-cópia", value: securityEnvironment.antiCopy ? "Ativo" : "Desativado", inline: true },
             { name: "Risk Score", value: `Limite: **${securityEnvironment.riskThreshold}**`, inline: true },
             { name: "Anti-nuke", value: `${securityEnvironment.destructiveThreshold} ações / 30s`, inline: true },
-            { name: "Logs", value: this.logChannelId ? `<#${this.logChannelId}>` : "DM do proprietário", inline: false },
+            { name: "Logs", value: this.logChannelId ? `<#${this.logChannelId}>` : "Canal privado não configurado", inline: false },
             { name: "Snapshot", value: snapshot ? `Salvo <t:${Math.floor(snapshot.createdAt / 1000)}:R> • ${snapshot.roles.length} cargos • ${snapshot.channels.length} canais` : "Nenhum snapshot salvo", inline: false },
             { name: "Verificação", value: verification?.enabled ? `Ativa em <#${verification.channelId}> → <@&${verification.roleId}>` : "Não configurada/desativada", inline: false },
             { name: "Persistência", value: storage === "postgresql" ? "PostgreSQL + fallback local" : "Arquivo local", inline: true },
@@ -269,8 +272,8 @@ export class GeraisShield {
     }
 
     if (action === "test") {
-      await this.alert(guild, "Alerta de teste", "✅ O canal privado de segurança está recebendo alertas.");
-      return { content: "📣 Alerta de teste enviado." };
+      const delivered = await this.alert(guild, "Alerta de teste", "Teste de entrega do canal privado de segurança.");
+      return { content: delivered ? "📣 Alerta de teste enviado." : "⚠️ Alerta registrado, mas não entregue. Confira o canal privado e as permissões do bot." };
     }
 
     if (action === "incidents") {
@@ -459,7 +462,7 @@ export class GeraisShield {
       this.enabled = false;
       console.error("GERAIS SHIELD FINAL DESATIVADO: configure SECURITY_OWNER_ID.");
     }
-    if (!this.logChannelId) console.warn("Gerais Shield Final: sem canal de logs; tentarei DM ao proprietário.");
+    if (!this.logChannelId) console.warn("Gerais Shield Final: sem canal de logs; alertas ficarão registrados sem envio por DM.");
 
     for (const guild of this.client.guilds.cache.values()) {
       if (!this.isTargetGuild(guild.id)) continue;
@@ -522,7 +525,7 @@ export class GeraisShield {
     return incident;
   }
 
-  private async alert(guild: Guild, title: string, details: string, urgent = false): Promise<void> {
+  private async alert(guild: Guild, title: string, details: string, urgent = false): Promise<boolean> {
     const incident = this.recordIncident(guild.id, title, details, urgent);
     const embed = new EmbedBuilder()
       .setColor(urgent ? 0xed4245 : 0xfaa61a)
@@ -536,7 +539,7 @@ export class GeraisShield {
       if (channel?.type === ChannelType.GuildText) {
         if (channel.permissionsFor(guild.roles.everyone)?.has(PermissionFlagsBits.ViewChannel) === false) {
           const ok = await channel.send({ embeds: [embed], allowedMentions: { parse: [] } }).then(() => true).catch(() => false);
-          if (ok) return;
+          if (ok) return true;
         } else if (!this.isCooling(`public_logs:${guild.id}`, 3600_000)) {
           console.error("Gerais Shield Final: canal de logs está público. Recusando publicar nele.");
         }
@@ -544,6 +547,7 @@ export class GeraisShield {
     }
     // Sem fallback por DM: o incidente permanece registrado e a falha é sinalizada no console.
     console.warn(`[Gerais Shield Final] ${guild.id} ${title}: alerta privado não entregue.`);
+    return false;
   }
 
   private startSnapshotLoop(guild: Guild): void {
@@ -658,7 +662,7 @@ export class GeraisShield {
               { name: "Anti-nuke", value: `${securityEnvironment.destructiveThreshold} ações / 30s`, inline: true },
               { name: "Anti-clone", value: `${securityEnvironment.creationThreshold} criações / 30s`, inline: true },
               { name: "2FA da moderação", value: Number(interaction.guild.mfaLevel) >= 1 ? "Exigido pelo servidor" : "Não exigido — recomendado ativar no Discord", inline: false },
-              { name: "Logs", value: this.logChannelId ? `<#${this.logChannelId}>` : "DM do proprietário", inline: false },
+              { name: "Logs", value: this.logChannelId ? `<#${this.logChannelId}>` : "Canal privado não configurado", inline: false },
               { name: "Snapshot", value: snapshot ? `Salvo <t:${Math.floor(snapshot.createdAt / 1000)}:R> • ${snapshot.roles.length} cargos • ${snapshot.channels.length} canais` : "Nenhum snapshot salvo", inline: false },
               { name: "Verificação", value: verification?.enabled ? `Ativa em <#${verification.channelId}> → <@&${verification.roleId}>` : "Não configurada/desativada", inline: false },
               { name: "Bots permitidos", value: `${this.allowedBotIds.size}`, inline: true },
@@ -940,14 +944,17 @@ export class GeraisShield {
     await this.alert(member.guild, "Bot não autorizado detectado", `Bot: <@${member.id}> • adicionado por: ${actorId ? `<@${actorId}>` : "não identificado"}. O bot não está na allowlist anti-cópia.`, true);
     if (!this.canAutomate()) return;
     if (member.kickable) await member.kick("Gerais Shield Final: bot não autorizado / proteção anti-cópia").catch(() => undefined);
-    if (actorId && !this.isOwner(actorId) && actorId !== this.client.user?.id) await this.contain(member.guild, actorId, "adição de bot não autorizado");
+    if (actorId && !this.isTrustedAdmin(actorId) && actorId !== member.guild.ownerId && actorId !== this.client.user?.id) await this.contain(member.guild, actorId, "adição de bot não autorizado");
   }
 
   private scheduleRecovery(guild: Guild): void {
     const current = this.lockdown;
     if (!current || current.guildId !== guild.id) return;
     const remaining = Math.max(0, current.expiresAt - Date.now());
-    setTimeout(() => { void this.restoreLockdown(guild).catch((error) => console.error("Gerais Shield Final/recuperação:", error)); }, remaining).unref();
+    setTimeout(() => {
+      if (this.lockdown !== current) return;
+      void this.restoreLockdown(guild).catch((error) => console.error("Gerais Shield Final/recuperação:", error));
+    }, remaining).unref();
   }
 
   private async restoreLockdown(guild: Guild): Promise<boolean> {
@@ -1025,21 +1032,32 @@ export class GeraisShield {
     }
   }
 
-  private async executorFromAudit(guild: Guild, type: AuditLogEvent, targetId: string): Promise<string | null> {
+  private async executorFromAudit(
+    guild: Guild, type: AuditLogEvent, targetId: string,
+    options: { dedupe?: boolean; matches?: (changes: readonly { key: string; new?: unknown }[]) => boolean } = {},
+  ): Promise<string | null> {
     try {
+      const observedAt = Date.now();
       await new Promise((done) => setTimeout(done, 900));
       const entries = await guild.fetchAuditLogs({ type, limit: 10 });
-      const entry = entries.entries.find((item) => item.targetId === targetId && Date.now() - item.createdTimestamp <= 20_000);
-      return entry?.executorId ?? null;
+      const matches = entries.entries.filter((item) => item.targetId === targetId &&
+        item.createdTimestamp >= observedAt - 5_000 && item.createdTimestamp <= Date.now() &&
+        (!options.matches || options.matches(item.changes)));
+      // Vários executores plausíveis: não atribuir a ação a uma pessoa sem certeza.
+      if (new Set(matches.map(item => item.executorId)).size !== 1) return null;
+      const entry = matches.first();
+      if (!entry?.executorId) return null;
+      if (options.dedupe && !this.auditDeduper.accept(`${guild.id}:${entry.id}`)) return null;
+      return entry.executorId;
     } catch { return null; }
   }
 
   private async maybeAutoRestore(guild: Guild): Promise<void> {
-    if (!securityEnvironment.autoRestore || this.autoRestoreRunning) return;
-    const snapshot = await loadGuildSnapshot(guild.id);
-    if (!snapshot) return;
+    if (!securityEnvironment.autoRestore || this.autoRestoreRunning || !this.canAutomate()) return;
     this.autoRestoreRunning = true;
     try {
+      const snapshot = await loadGuildSnapshot(guild.id);
+      if (!snapshot || !this.canAutomate()) return;
       const report = await restoreGuildSnapshot(guild, snapshot);
       await this.alert(guild, "Auto-restauração anti-nuke", `Snapshot aplicado. Cargos: ${report.rolesCreated} • canais: ${report.channelsCreated} • ignorados: ${report.skipped}.`, true);
     } finally { this.autoRestoreRunning = false; }
@@ -1047,23 +1065,22 @@ export class GeraisShield {
 
   async destructiveAction(guild: Guild, type: AuditLogEvent, targetId: string, label: string): Promise<void> {
     if (!this.isActive(guild.id)) return;
-    const actorId = await this.executorFromAudit(guild, type, targetId);
-    if (actorId && (this.isOwner(actorId) || actorId === this.client.user?.id)) return;
+    const actorId = await this.executorFromAudit(guild, type, targetId, { dedupe: true });
+    if (actorId && (this.isOwner(actorId) || actorId === guild.ownerId || actorId === this.client.user?.id)) return;
     const count = actorId ? this.destructive.record(`${guild.id}:${actorId}`) : 0;
     if (!actorId || count === 1 || count === securityEnvironment.destructiveThreshold || count % 5 === 0) {
       await this.alert(guild, `Ação administrativa: ${label}`, `Alvo: \`${targetId}\` • responsável: ${actorId ? `<@${actorId}>` : "não identificado"}.${actorId ? ` ${count} ação(ões) destrutiva(s) em 30 segundos.` : " Confira o Audit Log."}`, count >= securityEnvironment.destructiveThreshold);
     }
-    if (actorId && count >= securityEnvironment.destructiveThreshold && this.canAutomate() && !this.contained.has(`${guild.id}:${actorId}`)) {
-      this.contained.add(`${guild.id}:${actorId}`);
-      await this.contain(guild, actorId, `${count} ações destrutivas em 30s`);
-      await this.maybeAutoRestore(guild);
+    if (actorId && count >= securityEnvironment.destructiveThreshold && this.canAutomate()) {
+      const contained = await this.contain(guild, actorId, `${count} ações destrutivas em 30s`);
+      if (contained && this.canAutomate()) await this.maybeAutoRestore(guild);
     }
   }
 
   async creationAction(guild: Guild, type: AuditLogEvent, targetId: string, label: string, remove?: () => Promise<unknown>): Promise<void> {
     if (!this.isActive(guild.id) || !securityEnvironment.antiCopy) return;
-    const actorId = await this.executorFromAudit(guild, type, targetId);
-    if (actorId && (this.isOwner(actorId) || actorId === this.client.user?.id)) return;
+    const actorId = await this.executorFromAudit(guild, type, targetId, { dedupe: true });
+    if (actorId && (this.isOwner(actorId) || actorId === guild.ownerId || actorId === this.client.user?.id)) return;
     const count = actorId ? this.creations.record(`${guild.id}:${actorId}`) : 0;
     if (!actorId || count === 1 || count === securityEnvironment.creationThreshold) {
       await this.alert(guild, `Anti-cópia: ${label}`, `Alvo: \`${targetId}\` • responsável: ${actorId ? `<@${actorId}>` : "não identificado"}.${actorId ? ` ${count} criação(ões) em 30 segundos.` : ""}`, count >= securityEnvironment.creationThreshold);
@@ -1074,45 +1091,68 @@ export class GeraisShield {
     }
   }
 
-  private async contain(guild: Guild, actorId: string, reason: string): Promise<void> {
-    const member = await guild.members.fetch(actorId).catch(() => null);
-    if (!member || member.id === guild.ownerId) {
-      await this.alert(guild, "Contenção manual necessária", `Não consigo conter <@${actorId}> automaticamente. Motivo detectado: ${reason}.`, true);
-      return;
+  private async contain(guild: Guild, actorId: string, reason: string): Promise<boolean> {
+    if (!this.canAutomate() || this.isOwner(actorId) || actorId === guild.ownerId || actorId === this.client.user?.id) return false;
+    const key = `${guild.id}:${actorId}`;
+    if (this.containmentInProgress.has(key) || this.isCooling(`contain:${key}`, 30_000)) return false;
+    this.containmentInProgress.add(key);
+    try {
+      const member = await guild.members.fetch(actorId).catch(() => null);
+      if (!member || !member.manageable || !this.canAutomate()) {
+        await this.alert(guild, "Contenção manual necessária", `Não consigo conter <@${actorId}> automaticamente. Motivo detectado: ${reason}.`, true);
+        return false;
+      }
+      const roles = member.roles.cache.filter((role) => !role.managed && role.editable && role.id !== guild.id && shouldQuarantineRoles(role.permissions.bitfield, CRITICAL_PERMISSIONS));
+      const removed: string[] = [];
+      for (const role of roles.values()) {
+        if (!this.canAutomate()) break;
+        if (await member.roles.remove(role, `Gerais Shield Final: ${reason}`).then(() => true).catch(() => false)) removed.push(role.id);
+      }
+      const timedOut = this.canAutomate() && member.moderatable
+        ? await member.timeout(60 * 60_000, `Gerais Shield Final: contenção (${reason})`).then(() => true).catch(() => false)
+        : false;
+      const success = removed.length > 0 || timedOut;
+      const title = success ? "Medidas de contenção aplicadas" : "Contenção não aplicada — revisão manual";
+      await this.alert(guild, title, `Responsável: <@${actorId}> • motivo: **${reason}** • cargos removidos: ${removed.length}/${roles.size}${removed.length ? " (" + removed.map(id => `<@&${id}>`).join(", ") + ")" : ""} • timeout: ${timedOut ? "aplicado" : "não aplicado"}. Verifique privilégios remanescentes.`, true);
+      return success;
+    } finally {
+      this.containmentInProgress.delete(key);
     }
-    const roles = member.roles.cache.filter((role) => !role.managed && role.editable && role.id !== guild.id && shouldQuarantineRoles(role.permissions.bitfield, CRITICAL_PERMISSIONS));
-    const removed: string[] = [];
-    for (const role of roles.values()) {
-      if (await member.roles.remove(role, `Gerais Shield Final: ${reason}`).then(() => true).catch(() => false)) removed.push(role.id);
-    }
-    if (member.moderatable) await member.timeout(60 * 60_000, `Gerais Shield Final: contenção (${reason})`).catch(() => undefined);
-    await this.alert(guild, "Conta administrativa contida", `Responsável: <@${actorId}> • motivo: **${reason}** • cargos perigosos removidos: ${removed.length ? removed.map((id) => `<@&${id}>`).join(", ") : "nenhum removível"}.`, true);
   }
 
   async memberRemove(member: GuildMember | PartialGuildMember): Promise<void> {
     if (!this.isActive(member.guild.id) || member.user?.bot) return;
-    const actorId = await this.executorFromAudit(member.guild, AuditLogEvent.MemberKick, member.id);
+    const actorId = await this.executorFromAudit(member.guild, AuditLogEvent.MemberKick, member.id, { dedupe: true });
     if (!actorId) return; // Saída voluntária: não é incidente.
-    if (this.isOwner(actorId) || actorId === this.client.user?.id) return;
+    if (this.isOwner(actorId) || actorId === member.guild.ownerId || actorId === this.client.user?.id) return;
     const count = this.destructive.record(`${member.guild.id}:${actorId}`);
     await this.alert(member.guild, "Expulsão de membro", `Membro: <@${member.id}> • executor: <@${actorId}> • ${count} expulsão(ões)/ações destrutivas recentes.`, count >= securityEnvironment.destructiveThreshold);
     if (count >= securityEnvironment.destructiveThreshold && this.canAutomate()) await this.contain(member.guild, actorId, "expulsões em massa");
   }
 
   async memberUpdate(oldMember: GuildMember | PartialGuildMember, newMember: GuildMember): Promise<void> {
-    if (!this.isActive(newMember.guild.id) || this.isOwner(newMember.id) || newMember.id === this.client.user?.id) return;
+    if (!this.isActive(newMember.guild.id)) return;
     if (!("roles" in oldMember) || !oldMember.roles) {
       if (!this.isCooling(`partial_member:${newMember.guild.id}:${newMember.id}`, 60_000)) await this.alert(newMember.guild, "Atualização de cargo parcialmente observada", `Não havia estado anterior completo para <@${newMember.id}>; consulte o Audit Log se a mudança for sensível.`);
       return;
     }
-    const newlyPrivileged = newMember.roles.cache.filter((role) => !oldMember.roles.cache.has(role.id) && shouldQuarantineRoles(role.permissions.bitfield, CRITICAL_PERMISSIONS));
-    if (!newlyPrivileged.size) return;
-    const actorId = await this.executorFromAudit(newMember.guild, AuditLogEvent.MemberRoleUpdate, newMember.id);
-    if (actorId && this.isOwner(actorId)) return;
-    await this.alert(newMember.guild, "Atribuição de cargo privilegiado", `Membro: <@${newMember.id}> • cargos: ${newlyPrivileged.map((r) => `<@&${r.id}>`).join(", ")} • executor: ${actorId ? `<@${actorId}>` : "não confirmado"}.`, true);
-    if (!this.canAutomate() || !actorId || actorId === this.client.user?.id || this.isTrustedAdmin(actorId)) return;
+    const added = newMember.roles.cache.filter(role => !oldMember.roles.cache.has(role.id));
+    const removed = oldMember.roles.cache.filter(role => !newMember.roles.cache.has(role.id));
+    if (!added.size && !removed.size) return;
+    const newlyPrivileged = added.filter(role => shouldQuarantineRoles(role.permissions.bitfield, CRITICAL_PERMISSIONS));
+    const actorId = await this.executorFromAudit(newMember.guild, AuditLogEvent.MemberRoleUpdate, newMember.id, {
+      matches: changes => auditRoleDeltaMatches(changes, [...added.keys()], [...removed.keys()]),
+    });
+    const actor = actorId ? await this.client.users.fetch(actorId).catch(() => null) : null;
+    const formatRoles = (roles: typeof added) => roles.map(role => `${role.name} (\`${role.id}\`)`).join(", ").slice(0, 450) || "nenhum";
+    await this.alert(newMember.guild, newlyPrivileged.size ? "Atribuição de cargo privilegiado" : "Cargos de membro alterados",
+      `Membro: ${newMember.user.tag} (\`${newMember.id}\`)\nAdicionados: ${formatRoles(added)}\nRemovidos: ${formatRoles(removed)}\nExecutor: ${actorId ? `${actor?.tag ?? "Nome indisponível"} (\`${actorId}\`)` : "não confirmado"}.`, newlyPrivileged.size > 0);
+    if (!newlyPrivileged.size || this.isOwner(newMember.id) || newMember.id === newMember.guild.ownerId || newMember.id === this.client.user?.id ||
+      !this.canAutomate() || !actorId || actorId === this.client.user?.id || actorId === newMember.guild.ownerId || this.isTrustedAdmin(actorId)) return;
     for (const role of newlyPrivileged.values()) {
-      if (role.editable && newMember.manageable) await newMember.roles.remove(role, "Gerais Shield Final: promoção administrativa não autorizada").catch(() => undefined);
+      if (!this.canAutomate()) break;
+      const reverted = role.editable && newMember.manageable && await newMember.roles.remove(role, "Gerais Shield Final: promoção administrativa não autorizada").then(() => true).catch(() => false);
+      if (!reverted) await this.alert(newMember.guild, "Falha ao reverter cargo privilegiado", `Membro: <@${newMember.id}> • cargo: <@&${role.id}>. Revise manualmente.`, true);
     }
   }
 
