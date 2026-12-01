@@ -534,7 +534,7 @@ export class GeraisShield {
     if (this.logChannelId) {
       const channel = await guild.channels.fetch(this.logChannelId).catch(() => null);
       if (channel?.type === ChannelType.GuildText) {
-        if (!channel.permissionsFor(guild.roles.everyone)?.has(PermissionFlagsBits.ViewChannel)) {
+        if (channel.permissionsFor(guild.roles.everyone)?.has(PermissionFlagsBits.ViewChannel) === false) {
           const ok = await channel.send({ embeds: [embed], allowedMentions: { parse: [] } }).then(() => true).catch(() => false);
           if (ok) return;
         } else if (!this.isCooling(`public_logs:${guild.id}`, 3600_000)) {
@@ -542,10 +542,7 @@ export class GeraisShield {
         }
       }
     }
-    if (securityEnvironment.ownerId) {
-      const owner = await this.client.users.fetch(securityEnvironment.ownerId).catch(() => null);
-      if (owner && await owner.send({ embeds: [embed], allowedMentions: { parse: [] } }).then(() => true).catch(() => false)) return;
-    }
+    // Sem fallback por DM: o incidente permanece registrado e a falha é sinalizada no console.
     console.warn(`[Gerais Shield Final] ${guild.id} ${title}: alerta privado não entregue.`);
   }
 
