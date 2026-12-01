@@ -529,8 +529,11 @@ export class GeraisShield {
   }
 
   async flushState(): Promise<void> {
-    if (this.saveTimer) { clearTimeout(this.saveTimer); this.saveTimer = null; }
-    this.saveChain = this.saveChain.then(() => this.save());
+    if (this.saveTimer) {
+      clearTimeout(this.saveTimer);
+      this.saveTimer = null;
+      this.saveChain = this.saveChain.then(() => this.save());
+    }
     await this.saveChain;
   }
 
