@@ -120,3 +120,40 @@ export function scoreJoinRisk(input: JoinRiskInput): JoinRiskResult {
   }
   return { score, factors };
 }
+
+/** Impede contar novamente uma mesma entrada de auditoria durante a janela de correlação. */
+export class AuditEntryDeduper {
+  private readonly entries = new Map<string, number>();
+  private readonly ttlMs: number;
+  private readonly maxEntries: number;
+  constructor(ttlMs = 60_000, maxEntries = 10_000) {
+    this.ttlMs = ttlMs;
+    this.maxEntries = maxEntries;
+  }
+  accept(key: string, now = Date.now()): boolean {
+    for (const [id, expiresAt] of this.entries) {
+      if (expiresAt > now) break;
+      this.entries.delete(id);
+    }
+    if (this.entries.has(key)) return false;
+    // Em saturação, falha de forma conservadora: não conta uma ação incerta.
+    if (this.entries.size >= this.maxEntries) return false;
+    this.entries.set(key, now + this.ttlMs);
+    return true;
+  }
+}
+
+/** Confere o conjunto exato de cargos do evento, sem atribuir mudanças antigas ao executor atual. */
+export function auditRoleDeltaMatches(
+  changes: readonly { key: string; new?: unknown }[] | null | undefined,
+  addedIds: readonly string[],
+  removedIds: readonly string[],
+): boolean {
+  if (!changes || (!addedIds.length && !removedIds.length)) return false;
+  const idsFor = (key: string): string[] => changes.filter(c => c.key === key).flatMap(c =>
+    Array.isArray(c.new) ? c.new.flatMap(item =>
+      item && typeof item === "object" && typeof item.id === "string" ? [item.id] : []) : []);
+  const same = (a: readonly string[], b: readonly string[]) =>
+    a.length === b.length && new Set(a).size === a.length && a.every(id => b.includes(id));
+  return same(idsFor("$add"), addedIds) && same(idsFor("$remove"), removedIds);
+}
