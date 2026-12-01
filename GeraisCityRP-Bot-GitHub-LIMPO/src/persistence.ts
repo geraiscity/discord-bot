@@ -7,13 +7,15 @@ export type PersistenceMode = "postgresql" | "arquivo";
 let pool: PgPool | null = null;
 let initPromise: Promise<PgPool | null> | null = null;
 let lastDatabaseErrorAt = 0;
+let closing = false;
+let lastPoolWarningAt = 0;
 
 function databaseUrl(): string {
   return process.env.DATABASE_URL?.trim() ?? "";
 }
 
 async function initializePool(): Promise<PgPool | null> {
-  if (!databaseUrl()) return null;
+  if (closing || !databaseUrl()) return null;
   if (pool) return pool;
   if (Date.now() - lastDatabaseErrorAt < 30_000) return null;
 
@@ -22,7 +24,17 @@ async function initializePool(): Promise<PgPool | null> {
     max: 5,
     idleTimeoutMillis: 30_000,
     connectionTimeoutMillis: 8_000,
+    statement_timeout: 15_000,
+    query_timeout: 20_000,
+    application_name: "discord-bot",
     ssl: process.env.DATABASE_SSL === "false" ? false : undefined,
+  });
+
+  candidate.on("error", (error) => {
+    if (Date.now() - lastPoolWarningAt >= 30_000) {
+      lastPoolWarningAt = Date.now();
+      console.error("Conexão ociosa PostgreSQL interrompida:", error.message);
+    }
   });
 
   try {
@@ -108,6 +120,7 @@ async function initializePool(): Promise<PgPool | null> {
       create index if not exists gerais_roblox_events_user_idx
         on gerais_roblox_events (guild_id, user_id, created_at desc);
     `);
+    if (closing) { await candidate.end(); return null; }
     pool = candidate;
     console.log("Persistência PostgreSQL do Gerais Bot conectada.");
     return pool;
@@ -120,7 +133,7 @@ async function initializePool(): Promise<PgPool | null> {
 }
 
 async function getPool(): Promise<PgPool | null> {
-  if (!databaseUrl()) return null;
+  if (closing || !databaseUrl()) return null;
   if (pool) return pool;
   if (!initPromise) {
     initPromise = initializePool().finally(() => {
@@ -128,6 +141,11 @@ async function getPool(): Promise<PgPool | null> {
     });
   }
   return initPromise;
+}
+
+/** Health checks não iniciam conexão nem aguardam PostgreSQL. */
+export function cachedPersistenceMode(): PersistenceMode {
+  return pool ? "postgresql" : "arquivo";
 }
 
 export async function persistenceMode(): Promise<PersistenceMode> {
@@ -348,6 +366,8 @@ export async function loadLatestSnapshotFromDatabase<T>(guildId: string): Promis
 }
 
 export async function closePersistence(): Promise<void> {
+  closing = true;
+  await initPromise?.catch(() => null);
   if (!pool) return;
   const current = pool;
   pool = null;
