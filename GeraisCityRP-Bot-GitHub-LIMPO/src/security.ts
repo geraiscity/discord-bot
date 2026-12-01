@@ -588,16 +588,21 @@ export class GeraisShield {
       )
       .setFooter({ text: `Evento ${eventId} • auditoria privada` })
       .setTimestamp(observedAt);
-    let budget = 2400;
+    let budget = 2300;
     let count = 0;
+    let truncated = false;
     for (const field of presentation.fields ?? []) {
-      if (count++ >= 21) break;
+      if (count++ >= 20) { truncated = true; break; }
       const name = field.name.slice(0, 256);
-      const value = field.value.slice(0, Math.min(1024, budget - name.length));
-      if (budget <= name.length || !value) break;
+      const limit = Math.min(1024, budget - name.length);
+      if (limit < 1) { truncated = true; break; }
+      const value = field.value.length > limit ? field.value.slice(0, limit - 1) + "…" : field.value;
+      if (!value) continue;
+      if (value !== field.value || name !== field.name) truncated = true;
       embed.addFields({ ...field, name, value });
       budget -= name.length + value.length;
     }
+    if (truncated) embed.addFields({ name: "Limite de exibição", value: "Parte dos detalhes foi abreviada para respeitar os limites do Discord." });
     await channel.send({ embeds: [embed], allowedMentions: { parse: [] } }).catch(() => {
       if (!this.isCooling(`audit-log-send:${guild.id}:${id}`, 60_000)) console.warn("[AUDITORIA] Falha ao enviar log:", guild.id);
     });
@@ -1432,13 +1437,35 @@ export class GeraisShield {
   }
 
   async guildUpdate(oldGuild: Guild, newGuild: Guild): Promise<void> {
-    if (!this.isActive(newGuild.id)) return;
+    if (!this.isTargetGuild(newGuild.id)) return;
     const changed = oldGuild.name !== newGuild.name || oldGuild.icon !== newGuild.icon || oldGuild.verificationLevel !== newGuild.verificationLevel;
     if (!changed) return;
-    const actorId = await this.executorFromAudit(newGuild, AuditLogEvent.GuildUpdate, newGuild.id);
+    const observedAt = Date.now();
+    const nameBefore = oldGuild.name, nameAfter = newGuild.name;
+    const iconBefore = oldGuild.icon, iconAfter = newGuild.icon;
+    const levelBefore = oldGuild.verificationLevel, levelAfter = newGuild.verificationLevel;
+    let evidence: AuditEvidence | undefined;
+    const actorId = await this.executorFromAudit(newGuild, AuditLogEvent.GuildUpdate, newGuild.id, {
+      evidence: value => { evidence = value; },
+      matches: changes =>
+        (nameBefore === nameAfter || changes.some(c => c.key === "name" && c.old === nameBefore && c.new === nameAfter)) &&
+        (iconBefore === iconAfter || changes.some(c => c.key === "icon_hash" && (c.old ?? null) === iconBefore && (c.new ?? null) === iconAfter)) &&
+        (levelBefore === levelAfter || changes.some(c => c.key === "verification_level" && c.old === levelBefore && c.new === levelAfter)),
+    });
+    void this.actorLabel(actorId).then(actor => this.auditLog(newGuild, "Configuração do servidor alterada", `Responsável: ${actor}`, {
+      category: "SYSTEM", observedAt, evidence, severity: "warning",
+      fields: [
+        { name: "Nome", value: `${nameBefore} → ${nameAfter}` },
+        { name: "Ícone", value: iconBefore === iconAfter ? "Sem alteração" : "Alterado" },
+        { name: "Nível de verificação", value: `${levelBefore} → ${levelAfter}` },
+      ],
+    })).catch(error => console.error("[AUDITORIA] Configuração:", error));
+    if (!this.isActive(newGuild.id)) return;
     if (actorId && this.isOwner(actorId)) return;
     await this.alert(newGuild, "Configuração principal do servidor alterada", `Responsável: ${actorId ? `<@${actorId}>` : "não confirmado"}. Nome/ícone/verificação foram modificados.`, true);
-    if (!this.canAutomate() || !actorId || actorId === this.client.user?.id || this.isTrustedAdmin(actorId)) return;
+    if (!this.canAutomate() || !actorId || actorId === newGuild.ownerId || actorId === this.client.user?.id || this.isTrustedAdmin(actorId)) return;
+    const latest = await newGuild.fetch().catch(() => null);
+    if (!this.canAutomate() || !latest || latest.name !== nameAfter || latest.icon !== iconAfter || latest.verificationLevel !== levelAfter) return;
     if (oldGuild.name !== newGuild.name) await newGuild.setName(oldGuild.name, "Gerais Shield Final: reversão de nome").catch(() => undefined);
     if (oldGuild.verificationLevel !== newGuild.verificationLevel) await newGuild.setVerificationLevel(oldGuild.verificationLevel, "Gerais Shield Final: reversão de verificação").catch(() => undefined);
     if (oldGuild.icon !== newGuild.icon) {
