@@ -57,14 +57,7 @@ export async function syncBotCommands(options: SyncOptions): Promise<SyncResult>
   const guildIds = [...new Set(options.guildIds.filter(Boolean))];
 
   if (guildIds.length === 0) {
-    // Sem servidores conectados: registra globalmente, como no projeto original.
-    await api.replaceGlobal(commands);
-    return {
-      scope: "global",
-      guildCount: 0,
-      deletedGlobalCount: 0,
-      purgedAllGlobalCommands: false,
-    };
+    throw new Error("Nenhum servidor autorizado; sincronização cancelada.");
   }
 
   // PUT substitui a lista de comandos do aplicativo em cada servidor: limpa
