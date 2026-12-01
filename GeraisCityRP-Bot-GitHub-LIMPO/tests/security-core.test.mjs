@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { AuditEntryDeduper, auditRoleDeltaMatches, detectSensitiveContent, SlidingCounter, isProtectedChannel, isPrivilegedPermissionChange, shouldQuarantineRoles, scoreJoinRisk } from '../src/security-core.ts';
+import { shouldTimeoutJoinRisk, shouldExtendTimeout, auditPermissionChangeMatches, auditWebhookChannelMatches, AuditEntryDeduper, auditRoleDeltaMatches, detectSensitiveContent, SlidingCounter, isProtectedChannel, isPrivilegedPermissionChange, shouldQuarantineRoles, scoreJoinRisk } from '../src/security-core.ts';
 
 const base = { blockInvites: true, allowedInviteCodes: ['GeraisOficial'], protectedTerms: ['interior secreto'] };
 test('Bloqueia convites de terceiros, respeita lista permitida', () => {
@@ -56,4 +56,29 @@ test('Confirma apenas diferenças de cargos compatíveis com a auditoria', () =>
   assert.equal(auditRoleDeltaMatches(changes,['a','b'],[]),false);
   assert.equal(auditRoleDeltaMatches([],[],[]),false);
   assert.equal(auditRoleDeltaMatches(undefined,['a'],[]),false);
+});
+
+test('Restrição de entrada exige sinais fortes e pico real de raid', () => {
+  const risk = { accountAgeMs: 3600000, defaultAvatar:true, username:'user12345', joinsInWindow:8, raidThreshold:8, isBot:false, botAllowed:true };
+  assert.equal(shouldTimeoutJoinRisk(risk,7),true);
+  assert.equal(shouldTimeoutJoinRisk({...risk,joinsInWindow:4},7),false);
+  assert.equal(shouldTimeoutJoinRisk({...risk,accountAgeMs:365*86400000},7),false);
+  assert.equal(shouldTimeoutJoinRisk({...risk,isBot:true},7),false);
+});
+test('Não encurta timeout já mais longo', () => {
+  assert.equal(shouldExtendTimeout(12000,5000,1000),false);
+  assert.equal(shouldExtendTimeout(2000,5000,1000),true);
+  assert.equal(shouldExtendTimeout(null,5000,1000),true);
+});
+test('Auditoria exige permissões anterior e nova exatas', () => {
+  const changes = [{key:'permissions',old:'8',new:'16'}];
+  assert.equal(auditPermissionChangeMatches(changes,8n,16n),true);
+  assert.equal(auditPermissionChangeMatches(changes,0n,16n),false);
+  assert.equal(auditPermissionChangeMatches([],8n,16n),false);
+});
+test('Webhook exige canal explícito na entrada de auditoria', () => {
+  const changes = [{key:'channel_id',new:'111'}];
+  assert.equal(auditWebhookChannelMatches(changes,'111'),true);
+  assert.equal(auditWebhookChannelMatches(changes,'222'),false);
+  assert.equal(auditWebhookChannelMatches([{key:'name',new:'111'}],'111'),false);
 });
