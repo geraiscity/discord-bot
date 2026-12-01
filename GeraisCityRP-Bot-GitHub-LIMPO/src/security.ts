@@ -9,11 +9,13 @@ import {
   Invite,
   Message,
   PermissionFlagsBits,
+  PermissionsBitField,
   Role,
   TextChannel,
   type GuildBasedChannel,
   type PartialGuildMember,
 } from "discord.js";
+import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import {
@@ -51,6 +53,23 @@ import {
   verificationEnvironment,
   verificationStateFile,
 } from "./verification.js";
+
+type AuditEvidence = { id: string; createdAt: number; reason: string | null };
+type AuditPresentation = {
+  observedAt?: number;
+  evidence?: AuditEvidence;
+  fields?: Array<{ name: string; value: string; inline?: boolean }>;
+  severity?: "info" | "warning" | "critical";
+};
+function permissionNames(bits: bigint): string {
+  return new PermissionsBitField(bits).toArray().join(", ") || "Nenhuma";
+}
+function safeAuditReason(reason: string | null | undefined): string {
+  if (!reason?.trim()) return "Não informado";
+  if (detectSensitiveContent(reason, { blockInvites: false, allowedInviteCodes: [], protectedTerms: securityEnvironment.protectedTerms }) ||
+      /(?:password|senha|secret|segredo|token|api[_ -]?key|authorization|bearer)/i.test(reason)) return "Omitido por segurança";
+  return reason.slice(0, 500);
+}
 
 const CRITICAL_PERMISSIONS =
   PermissionFlagsBits.Administrator |
@@ -542,7 +561,9 @@ export class GeraisShield {
     return incident;
   }
 
-  private async auditLog(guild: Guild, title: string, details: string): Promise<void> {
+  private async auditLog(guild: Guild, title: string, details: string, presentation: AuditPresentation = {}): Promise<void> {
+    const observedAt = presentation.observedAt ?? Date.now();
+    const eventId = randomUUID();
     const id = process.env.GERAIS_LOG_CHANNEL_ID?.trim() || process.env.TICKET_LOG_CHANNEL_ID?.trim() || this.logChannelId;
     if (!id || !this.isTargetGuild(guild.id)) return;
     const channel = await guild.channels.fetch(id).catch(() => null);
@@ -553,11 +574,27 @@ export class GeraisShield {
       if (!this.isCooling(`audit-log-failure:${guild.id}`, 60_000)) console.warn("[AUDITORIA] Canal privado de logs indisponível:", guild.id);
       return;
     }
-    await channel.send({
-      embeds: [new EmbedBuilder().setColor(0x5865f2).setTitle(title.slice(0, 256))
-        .setDescription(details.slice(0, 3900)).setTimestamp()],
-      allowedMentions: { parse: [] },
-    }).catch(() => {
+    const embed = new EmbedBuilder()
+      .setColor(presentation.severity === "critical" ? 0xed4245 : presentation.severity === "warning" ? 0xfaa61a : 0x5865f2)
+      .setTitle(`AUDITORIA | ${title}`.slice(0, 256))
+      .setDescription(details.slice(0, 2000))
+      .addFields(
+        { name: "Servidor", value: `${guild.name} (\`${guild.id}\`)`, inline: true },
+        { name: "Evento observado", value: `<t:${Math.floor(observedAt / 1000)}:F> • ${new Date(observedAt).toISOString()}`, inline: false },
+        { name: "Origem", value: presentation.evidence ? `Audit Log do Discord • \`${presentation.evidence.id}\` • <t:${Math.floor(presentation.evidence.createdAt / 1000)}:F>` : "Evento recebido do Discord; registro de auditoria específico não confirmado", inline: false },
+        { name: "Motivo registrado", value: presentation.evidence ? safeAuditReason(presentation.evidence.reason) : "Indisponível", inline: false },
+      )
+      .setFooter({ text: `Evento ${eventId} • auditoria privada` })
+      .setTimestamp(observedAt);
+    let budget = 1800;
+    for (const field of presentation.fields ?? []) {
+      const name = field.name.slice(0, 256);
+      const value = field.value.slice(0, Math.min(1024, budget - name.length));
+      if (budget <= name.length || !value) break;
+      embed.addFields({ ...field, name, value });
+      budget -= name.length + value.length;
+    }
+    await channel.send({ embeds: [embed], allowedMentions: { parse: [] } }).catch(() => {
       if (!this.isCooling(`audit-log-send:${guild.id}`, 60_000)) console.warn("[AUDITORIA] Falha ao enviar log:", guild.id);
     });
   }
@@ -1114,7 +1151,7 @@ export class GeraisShield {
 
   private async executorFromAudit(
     guild: Guild, type: AuditLogEvent, targetId: string,
-    options: { dedupe?: boolean; matches?: (changes: readonly { key: string; old?: unknown; new?: unknown }[]) => boolean } = {},
+    options: { dedupe?: boolean; matches?: (changes: readonly { key: string; old?: unknown; new?: unknown }[]) => boolean; evidence?: (value: AuditEvidence) => void } = {},
   ): Promise<string | null> {
     try {
       const observedAt = Date.now();
@@ -1128,6 +1165,7 @@ export class GeraisShield {
       const entry = matches.first();
       if (!entry?.executorId) return null;
       if (options.dedupe && !this.auditDeduper.accept(`${guild.id}:${entry.id}`)) return null;
+      if (matches.size === 1) options.evidence?.({ id: entry.id, createdAt: entry.createdTimestamp, reason: entry.reason ?? null });
       return entry.executorId;
     } catch { return null; }
   }
@@ -1145,8 +1183,10 @@ export class GeraisShield {
 
   async destructiveAction(guild: Guild, type: AuditLogEvent, targetId: string, label: string, targetName?: string): Promise<void> {
     if (!this.isTargetGuild(guild.id)) return;
-    const actorId = await this.executorFromAudit(guild, type, targetId, { dedupe: true });
-    void this.actorLabel(actorId).then(actor => this.auditLog(guild, `Auditoria: ${label}`, `Alvo: ${targetName ?? "Nome indisponível"} (\`${targetId}\`)\nResponsável: ${actor}`)).catch(error => console.error("[AUDITORIA] Ação:", error));
+    const observedAt = Date.now();
+    let evidence: AuditEvidence | undefined;
+    const actorId = await this.executorFromAudit(guild, type, targetId, { dedupe: true, evidence: value => { evidence = value; } });
+    void this.actorLabel(actorId).then(actor => this.auditLog(guild, label, `Alvo: ${targetName ?? "Nome indisponível"} (\`${targetId}\`)\nResponsável: ${actor}`, { observedAt, evidence, severity: "warning" })).catch(error => console.error("[AUDITORIA] Ação:", error));
     if (!this.isActive(guild.id)) return;
     if (actorId && (this.isOwner(actorId) || actorId === guild.ownerId || actorId === this.client.user?.id)) return;
     const count = actorId ? this.destructive.record(`${guild.id}:${actorId}`) : 0;
@@ -1161,8 +1201,10 @@ export class GeraisShield {
 
   async creationAction(guild: Guild, type: AuditLogEvent, targetId: string, label: string, remove?: () => Promise<unknown>, targetName?: string): Promise<void> {
     if (!this.isTargetGuild(guild.id)) return;
-    const actorId = await this.executorFromAudit(guild, type, targetId, { dedupe: true });
-    void this.actorLabel(actorId).then(actor => this.auditLog(guild, `Auditoria: ${label}`, `Alvo: ${targetName ?? "Nome indisponível"} (\`${targetId}\`)\nResponsável: ${actor}`)).catch(error => console.error("[AUDITORIA] Criação:", error));
+    const observedAt = Date.now();
+    let evidence: AuditEvidence | undefined;
+    const actorId = await this.executorFromAudit(guild, type, targetId, { dedupe: true, evidence: value => { evidence = value; } });
+    void this.actorLabel(actorId).then(actor => this.auditLog(guild, label, `Alvo: ${targetName ?? "Nome indisponível"} (\`${targetId}\`)\nResponsável: ${actor}`, { observedAt, evidence, severity: "info" })).catch(error => console.error("[AUDITORIA] Criação:", error));
     if (!this.isActive(guild.id) || !securityEnvironment.antiCopy) return;
     if (actorId && (this.isOwner(actorId) || actorId === guild.ownerId || actorId === this.client.user?.id)) return;
     const count = actorId ? this.creations.record(`${guild.id}:${actorId}`) : 0;
@@ -1229,23 +1271,44 @@ export class GeraisShield {
     const removed = oldMember.roles.cache.filter(role => !newMember.roles.cache.has(role.id));
     if (!added.size && !removed.size) return;
     const newlyPrivileged = added.filter(role => shouldQuarantineRoles(role.permissions.bitfield, CRITICAL_PERMISSIONS));
+    const observedAt = Date.now();
+    let evidence: AuditEvidence | undefined;
     const actorId = await this.executorFromAudit(newMember.guild, AuditLogEvent.MemberRoleUpdate, newMember.id, {
+      evidence: value => { evidence = value; },
       matches: changes => auditRoleDeltaMatches(changes, [...added.keys()], [...removed.keys()]),
     });
-    const actor = actorId ? await this.client.users.fetch(actorId).catch(() => null) : null;
-    const formatRoles = (roles: typeof added) => roles.map(role => `${role.name} (\`${role.id}\`)`).join(", ").slice(0, 450) || "nenhum";
-    const logDetails =
-      `Membro: ${newMember.user.tag} (\`${newMember.id}\`)\nAdicionados: ${formatRoles(added)}\nRemovidos: ${formatRoles(removed)}\nExecutor: ${actorId ? `${actor?.tag ?? "Nome indisponível"} (\`${actorId}\`)` : "não confirmado"}.`;
-    void this.auditLog(newMember.guild, "Cargos de membro alterados", logDetails).catch(error => console.error("[AUDITORIA] Cargos:", error));
-    if (!this.isActive(newMember.guild.id)) return;
-    if (newlyPrivileged.size) await this.alert(newMember.guild, "Atribuição de cargo privilegiado", logDetails, true);
-    if (!newlyPrivileged.size || this.isOwner(newMember.id) || newMember.id === newMember.guild.ownerId || newMember.id === this.client.user?.id ||
-      !this.canAutomate() || !actorId || actorId === this.client.user?.id || actorId === newMember.guild.ownerId || this.isTrustedAdmin(actorId)) return;
-    for (const role of newlyPrivileged.values()) {
-      if (!this.canAutomate()) break;
-      const reverted = role.editable && newMember.manageable && await newMember.roles.remove(role, "Gerais Shield Final: promoção administrativa não autorizada").then(() => true).catch(() => false);
-      if (!reverted) await this.alert(newMember.guild, "Falha ao reverter cargo privilegiado", `Membro: <@${newMember.id}> • cargo: <@&${role.id}>. Revise manualmente.`, true);
+    const actor = await this.actorLabel(actorId);
+    const formatRoles = (roles: typeof added) => roles.map(role => `${role.name} (\`${role.id}\`)`).join("\n").slice(0, 600) || "Nenhum";
+    const logDetails = `Membro: ${newMember.user.tag} (\`${newMember.id}\`)\nResponsável: ${actor}`;
+    let result = "Nenhuma intervenção: não houve adição de cargo crítico.";
+    const reverted: string[] = [];
+    const failed: string[] = [];
+    if (newlyPrivileged.size) {
+      if (!this.isActive(newMember.guild.id)) result = "Shield inativo: somente auditoria.";
+      else if (!actorId) result = "Responsável não confirmado: revisão manual.";
+      else if (!this.canAutomate()) result = "Somente alerta: proteção automática desativada.";
+      else if (this.isOwner(newMember.id) || newMember.id === newMember.guild.ownerId || newMember.id === this.client.user?.id ||
+        actorId === this.client.user?.id || actorId === newMember.guild.ownerId || this.isTrustedAdmin(actorId)) result = "Ação isenta de reversão pela política atual.";
+      else {
+        for (const role of newlyPrivileged.values()) {
+          if (!this.canAutomate()) { failed.push(role.name); continue; }
+          const ok = role.editable && newMember.manageable && await newMember.roles.remove(role, "Gerais Shield Final: promoção administrativa não autorizada").then(() => true).catch(() => false);
+          (ok ? reverted : failed).push(role.name);
+        }
+        result = `Revertidos: ${reverted.join(", ") || "nenhum"}; não revertidos: ${failed.join(", ") || "nenhum"}.`;
+      }
+      if (this.isActive(newMember.guild.id)) await this.alert(newMember.guild, "Atribuição de cargo privilegiado", `${logDetails}\nAdicionados: ${formatRoles(added)}\nRemovidos: ${formatRoles(removed)}\nResultado: ${result}`, true);
     }
+    await this.auditLog(newMember.guild, "Cargos de membro alterados", logDetails, {
+      observedAt, evidence, severity: newlyPrivileged.size ? "warning" : "info",
+      fields: [
+        { name: `Cargos adicionados (${added.size})`, value: formatRoles(added) },
+        { name: `Cargos removidos (${removed.size})`, value: formatRoles(removed) },
+        { name: "Permissões gerais adquiridas", value: permissionNames(newMember.permissions.bitfield & ~oldMember.permissions.bitfield) },
+        { name: "Permissões gerais perdidas", value: permissionNames(oldMember.permissions.bitfield & ~newMember.permissions.bitfield) },
+        { name: "Resultado da proteção", value: result },
+      ],
+    });
   }
 
   async inviteCreate(invite: Invite): Promise<void> {
@@ -1261,7 +1324,7 @@ export class GeraisShield {
     const changed = oldRole.name !== newRole.name || oldRole.permissions.bitfield !== newRole.permissions.bitfield || oldRole.color !== newRole.color || oldRole.hoist !== newRole.hoist || oldRole.mentionable !== newRole.mentionable;
     if (changed) void (async () => {
       const actor = await this.executorFromAudit(newRole.guild, AuditLogEvent.RoleUpdate, newRole.id);
-      await this.auditLog(newRole.guild, "Cargo alterado", `Cargo: ${oldRole.name} → ${newRole.name} (\`${newRole.id}\`)\nPermissões: ${oldRole.permissions.bitfield} → ${newRole.permissions.bitfield}\nResponsável: ${await this.actorLabel(actor)}`);
+      await this.auditLog(newRole.guild, "Cargo alterado", `Cargo: ${oldRole.name} → ${newRole.name} (\`${newRole.id}\`)\nPermissões adicionadas: ${permissionNames(newRole.permissions.bitfield & ~oldRole.permissions.bitfield)}\nPermissões removidas: ${permissionNames(oldRole.permissions.bitfield & ~newRole.permissions.bitfield)}\nResponsável: ${await this.actorLabel(actor)}`);
     })().catch(error => console.error("[AUDITORIA] Cargo:", error));
     if (!this.isActive(newRole.guild.id)) return;
     const dangerous = isPrivilegedPermissionChange(oldRole.permissions.bitfield, newRole.permissions.bitfield, CRITICAL_PERMISSIONS);
