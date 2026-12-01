@@ -35,7 +35,7 @@ export const commandDefinitions = [
   new SlashCommandBuilder()
     .setContexts(InteractionContextType.Guild)
     .setName("painel-admin")
-    .setDescription("Abre o Gerais Control Center privado.")
+    .setDescription("Abre o Centro de Controle privado.")
     .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild.toString()),
 
   new SlashCommandBuilder()
