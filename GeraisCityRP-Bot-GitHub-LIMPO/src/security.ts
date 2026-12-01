@@ -173,9 +173,11 @@ export class GeraisShield {
   constructor(private readonly client: Client) {}
 
   isOwner(userId: string): boolean { return Boolean(securityEnvironment.ownerId) && userId === securityEnvironment.ownerId; }
-  isTargetGuild(guildId: string): boolean { return !securityEnvironment.guildId || securityEnvironment.guildId === guildId; }
+  isTargetGuild(guildId: string): boolean {
+    return securityEnvironment.guildId ? securityEnvironment.guildId === guildId : this.client.guilds.cache.size === 1 && this.client.guilds.cache.has(guildId);
+  }
   shouldRestrictCommand(name: string): boolean { return name === "seguranca" || (securityEnvironment.restrictManagementCommands && OWNER_COMMANDS.has(name)); }
-  isActive(guildId: string): boolean { return Boolean(securityEnvironment.ownerId && this.enabled && this.isTargetGuild(guildId)); }
+  isActive(guildId: string): boolean { return Boolean(validSnowflake(securityEnvironment.ownerId) && this.enabled && this.isTargetGuild(guildId)); }
   isAllowedBot(userId: string): boolean { return userId === this.client.user?.id || this.allowedBotIds.has(userId); }
   isTrustedAdmin(userId: string): boolean { return this.isOwner(userId) || this.trustedAdminIds.has(userId); }
   private canAutomate(): boolean { return this.enabled && this.mode === "proteger" && !this.safeMode; }
@@ -277,7 +279,7 @@ export class GeraisShield {
     }
 
     if (action === "incidents") {
-      const latest = this.incidents.slice(-10).reverse();
+      const latest = this.incidents.filter(item => item.guildId === guild.id).slice(-10).reverse();
       const text = latest.length
         ? latest.map((item) => `**${item.urgent ? "🚨" : "🛡️"} ${item.title}** • <t:${Math.floor(item.createdAt / 1000)}:R>\n\`${item.id}\` • ${item.details.slice(0, 220)}`).join("\n\n")
         : "Nenhum incidente armazenado.";
@@ -286,7 +288,7 @@ export class GeraisShield {
 
     if (action === "incident") {
       const id = params.incidentId?.trim() ?? "";
-      const incident = this.incidents.find((item) => item.id === id);
+      const incident = this.incidents.find((item) => item.id === id && item.guildId === guild.id);
       if (!incident) return { content: "Incidente não encontrado no histórico local." };
       return {
         embeds: [new EmbedBuilder()
@@ -366,7 +368,7 @@ export class GeraisShield {
       const channelId = params.channelId?.trim() ?? "";
       if (!validSnowflake(channelId)) return { content: "Informe um ID de canal válido." };
       const channel = await guild.channels.fetch(channelId).catch(() => null);
-      if (!channel || channel.type !== ChannelType.GuildText || channel.permissionsFor(guild.roles.everyone)?.has(PermissionFlagsBits.ViewChannel)) {
+      if (!channel || channel.type !== ChannelType.GuildText || channel.permissionsFor(guild.roles.everyone)?.has(PermissionFlagsBits.ViewChannel) !== false) {
         return { content: "Escolha um canal de texto privado, invisível para @everyone." };
       }
       this.logChannelId = channel.id;
@@ -446,11 +448,11 @@ export class GeraisShield {
       if (stored.mode === "alerta" || stored.mode === "proteger") this.mode = stored.mode;
       if (typeof stored.safeMode === "boolean") this.safeMode = stored.safeMode;
       if (typeof stored.logChannelId === "string" && (!stored.logChannelId || validSnowflake(stored.logChannelId))) this.logChannelId = stored.logChannelId;
-      if (stored.lockdown && typeof stored.lockdown.guildId === "string" && Number.isFinite(stored.lockdown.expiresAt)) this.lockdown = stored.lockdown;
-      for (const id of stored.allowedBotIds ?? []) if (validSnowflake(id)) this.allowedBotIds.add(id);
-      for (const id of stored.trustedAdminIds ?? []) if (validSnowflake(id)) this.trustedAdminIds.add(id);
-      this.incidents = (stored.incidents ?? [])
-        .filter((item) => item && typeof item.id === "string")
+      if (stored.lockdown && this.isTargetGuild(stored.lockdown.guildId) && Number.isFinite(stored.lockdown.expiresAt) && Number.isInteger(stored.lockdown.previousLevel) && stored.lockdown.previousLevel >= 0 && stored.lockdown.previousLevel < 4) this.lockdown = stored.lockdown;
+      for (const id of Array.isArray(stored.allowedBotIds) ? stored.allowedBotIds : []) if (typeof id === "string" && validSnowflake(id)) this.allowedBotIds.add(id);
+      for (const id of Array.isArray(stored.trustedAdminIds) ? stored.trustedAdminIds : []) if (typeof id === "string" && validSnowflake(id)) this.trustedAdminIds.add(id);
+      this.incidents = (Array.isArray(stored.incidents) ? stored.incidents : [])
+        .filter((item) => item && typeof item.id === "string" && typeof item.title === "string" && typeof item.details === "string" && Number.isFinite(item.createdAt))
         .map((item) => ({ ...item, guildId: item.guildId || securityEnvironment.guildId || "unknown" }))
         .slice(-200);
     }
@@ -555,7 +557,7 @@ export class GeraisShield {
     const interval = securityEnvironment.snapshotIntervalMinutes * 60_000;
     const takeSafeSnapshot = async () => {
       if (!this.isActive(guild.id)) return;
-      if (Date.now() - this.lastUrgentAt < 10 * 60_000) return;
+      if (this.autoRestoreRunning || this.lockdown || Date.now() - this.lastUrgentAt < 10 * 60_000) return;
       const existing = await loadGuildSnapshot(guild.id);
       if (!existing || Date.now() - existing.createdAt >= interval) {
         await createGuildSnapshot(guild).catch((error) => console.error("Gerais Shield Final/snapshot automático:", error));
@@ -710,8 +712,8 @@ export class GeraisShield {
 
       if (subcommand === "teste") {
         await interaction.deferReply({ ephemeral: true });
-        await this.alert(interaction.guild, "Alerta de teste", "✅ O canal privado de segurança está recebendo alertas.");
-        await interaction.editReply("Alerta enviado. Confira o canal de segurança ou sua DM.");
+        const delivered = await this.alert(interaction.guild, "Alerta de teste", "Teste de entrega do canal privado de segurança.");
+        await interaction.editReply(delivered ? "Alerta enviado. Confira o canal de segurança." : "Alerta registrado, mas não entregue. Confira o canal privado e as permissões do bot.");
         return;
       }
     }
@@ -720,7 +722,7 @@ export class GeraisShield {
       if (subcommand === "canal") {
         const channel = interaction.options.getChannel("canal", true);
         const resolved = await interaction.guild.channels.fetch(channel.id).catch(() => null);
-        if (!resolved || resolved.type !== ChannelType.GuildText || resolved.permissionsFor(interaction.guild.roles.everyone)?.has(PermissionFlagsBits.ViewChannel)) {
+        if (!resolved || resolved.type !== ChannelType.GuildText || resolved.permissionsFor(interaction.guild.roles.everyone)?.has(PermissionFlagsBits.ViewChannel) !== false) {
           await interaction.reply({ content: "Escolha um canal de texto privado, invisível para @everyone.", ephemeral: true });
           return;
         }
@@ -732,7 +734,7 @@ export class GeraisShield {
       }
 
       if (subcommand === "incidentes") {
-        const latest = this.incidents.slice(-10).reverse();
+        const latest = this.incidents.filter(item => item.guildId === interaction.guild!.id).slice(-10).reverse();
         const text = latest.length
           ? latest.map((item) => `**${item.urgent ? "🚨" : "🛡️"} ${item.title}** • <t:${Math.floor(item.createdAt / 1000)}:R>\n\`${item.id}\` • ${item.details.slice(0, 220)}`).join("\n\n")
           : "Nenhum incidente armazenado.";
@@ -742,7 +744,7 @@ export class GeraisShield {
 
       if (subcommand === "incidente") {
         const id = interaction.options.getString("id", true).trim();
-        const incident = this.incidents.find((item) => item.id === id);
+        const incident = this.incidents.find((item) => item.id === id && item.guildId === interaction.guild!.id);
         if (!incident) {
           await interaction.reply({ content: "Incidente não encontrado no histórico local.", ephemeral: true });
           return;
@@ -999,7 +1001,7 @@ export class GeraisShield {
     if (!this.isActive(newChannel.guild.id) || !("permissionOverwrites" in newChannel) || !("permissionOverwrites" in oldChannel)) return;
     const oldTopic = "topic" in oldChannel && typeof oldChannel.topic === "string" ? oldChannel.topic : null;
     const newTopic = "topic" in newChannel && typeof newChannel.topic === "string" ? newChannel.topic : null;
-    const ticketMeta = parseTicketTopic(newTopic ?? oldTopic);
+    const ticketMeta = parseTicketTopic(newTopic) ?? parseTicketTopic(oldTopic);
     if (ticketMeta) this.observedPrivateChannels.add(newChannel.id);
     if (!this.observedPrivateChannels.has(newChannel.id) && !isProtectedChannel(newChannel.id, newTopic, securityEnvironment.protectedChannelIds)) return;
 
