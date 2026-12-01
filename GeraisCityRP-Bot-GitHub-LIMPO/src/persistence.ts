@@ -142,7 +142,7 @@ async function initializePool(): Promise<PgPool | null> {
     if (closing) { await candidate.end(); return null; }
     pool = candidate;
     databaseHealthy = true;
-    console.log("Persistência PostgreSQL do Gerais Bot conectada.");
+    console.log("Persistência PostgreSQL do Bot conectada.");
     return pool;
   } catch (error) {
     databaseHealthy = false;
