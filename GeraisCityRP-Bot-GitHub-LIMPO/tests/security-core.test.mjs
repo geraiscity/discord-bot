@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { detectSensitiveContent, SlidingCounter, isProtectedChannel, isPrivilegedPermissionChange, shouldQuarantineRoles, scoreJoinRisk } from '../src/security-core.ts';
+import { AuditEntryDeduper, auditRoleDeltaMatches, detectSensitiveContent, SlidingCounter, isProtectedChannel, isPrivilegedPermissionChange, shouldQuarantineRoles, scoreJoinRisk } from '../src/security-core.ts';
 
 const base = { blockInvites: true, allowedInviteCodes: ['GeraisOficial'], protectedTerms: ['interior secreto'] };
 test('Bloqueia convites de terceiros, respeita lista permitida', () => {
@@ -39,4 +39,21 @@ test('Risk Score sobe para contas novas em pico e bots não autorizados', () => 
   assert.ok(human.factors.includes('entrada durante pico de raid'));
   const bot = scoreJoinRisk({ accountAgeMs: 365 * 86400000, defaultAvatar:false, username:'BotSeguro', joinsInWindow:1, raidThreshold:8, isBot:true, botAllowed:false });
   assert.equal(bot.score, 10);
+});
+
+test('Não conta a mesma entrada de auditoria duas vezes; expira e limita o cache', () => {
+  const seen = new AuditEntryDeduper(1000, 2);
+  assert.equal(seen.accept('guild:a', 0), true);
+  assert.equal(seen.accept('guild:a', 1), false);
+  assert.equal(seen.accept('guild:b', 2), true);
+  assert.equal(seen.accept('guild:c', 3), false);
+  assert.equal(seen.accept('guild:a', 1000), true);
+});
+test('Confirma apenas diferenças de cargos compatíveis com a auditoria', () => {
+  const changes = [{key:'$add',new:[{id:'a'},{id:'b'}]},{key:'$remove',new:[{id:'c'}]}];
+  assert.equal(auditRoleDeltaMatches(changes,['b','a'],['c']),true);
+  assert.equal(auditRoleDeltaMatches(changes,['a'],['c']),false);
+  assert.equal(auditRoleDeltaMatches(changes,['a','b'],[]),false);
+  assert.equal(auditRoleDeltaMatches([],[],[]),false);
+  assert.equal(auditRoleDeltaMatches(undefined,['a'],[]),false);
 });
