@@ -2,7 +2,6 @@ import {
   ChannelType,
   Guild,
   OverwriteType,
-  PermissionFlagsBits,
   type GuildBasedChannel,
 } from "discord.js";
 import { mkdir, readFile, readdir, rename, unlink, writeFile } from "node:fs/promises";
@@ -24,8 +23,9 @@ function journalPath(snapshot: GuildSnapshot): string {
 async function readJournal(snapshot: GuildSnapshot): Promise<RestoreJournal> {
   try {
     const journal = JSON.parse(await readFile(journalPath(snapshot), "utf8")) as RestoreJournal;
-    if (!journal || !journal.roles || !journal.channels ||
-        (journal.pending !== null && typeof journal.pending !== "string")) throw new Error("Journal de restauração inválido.");
+    const validMap = (value: unknown): boolean => Boolean(value && typeof value === "object" && !Array.isArray(value) && Object.entries(value).every(([key, target]) => /^\d{15,22}$/.test(key) && typeof target === "string" && /^\d{15,22}$/.test(target)));
+    if (!journal || !validMap(journal.roles) || !validMap(journal.channels) ||
+        (journal.pending !== null && (typeof journal.pending !== "string" || !/^(role|channel):\d{15,22}$/.test(journal.pending)))) throw new Error("Journal de restauração inválido.");
     return journal;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
@@ -153,7 +153,9 @@ async function createSnapshotUnlocked(guild: Guild): Promise<GuildSnapshot> {
 
   const historyDir = join(HISTORY_DIR, guild.id);
   await mkdir(historyDir, { recursive: true });
-  await writeFile(join(historyDir, `snapshot-${snapshot.createdAt}.json`), JSON.stringify(snapshot, null, 2), { mode: 0o600 });
+  const historyPath = join(historyDir, `snapshot-${snapshot.createdAt}.json`);
+  await writeFile(historyPath + ".tmp", JSON.stringify(snapshot, null, 2), { mode: 0o600 });
+  await rename(historyPath + ".tmp", historyPath);
   await rotateHistory(guild.id);
   await saveSnapshotToDatabase(guild.id, snapshot.createdAt, snapshot);
   return snapshot;
@@ -161,6 +163,12 @@ async function createSnapshotUnlocked(guild: Guild): Promise<GuildSnapshot> {
 
 function normalizeSnapshot(parsed: GuildSnapshot | (Omit<GuildSnapshot, "version"> & { version: 2 }), guildId: string): GuildSnapshot | null {
   if (!parsed || (parsed.version !== 2 && parsed.version !== 3) || parsed.guildId !== guildId || !Number.isSafeInteger(parsed.createdAt) || parsed.createdAt <= 0 || !Array.isArray(parsed.roles) || !Array.isArray(parsed.channels)) return null;
+  const id = (value: unknown): value is string => typeof value === "string" && /^\d{15,22}$/.test(value);
+  const bits = (value: unknown): value is string => typeof value === "string" && /^\d{1,25}$/.test(value);
+  const name = (value: unknown): value is string => typeof value === "string" && value.length > 0 && value.length <= 100;
+  if (parsed.roles.some(r => !r || !id(r.id) || r.id === guildId || !name(r.name) || !bits(r.permissions) || !Number.isInteger(r.color) || r.color < 0 || r.color > 0xffffff || typeof r.hoist !== "boolean" || typeof r.mentionable !== "boolean")) return null;
+  if (parsed.channels.some(c => !c || !id(c.id) || !name(c.name) || !Number.isInteger(c.type) || (c.parentId !== null && !id(c.parentId)) || !Array.isArray(c.permissionOverwrites) || c.permissionOverwrites.some(o => !o || !id(o.id) || ![OverwriteType.Member, OverwriteType.Role].includes(o.type) || !bits(o.allow) || !bits(o.deny)))) return null;
+  if (new Set(parsed.roles.map(r => r.id)).size !== parsed.roles.length || new Set(parsed.channels.map(c => c.id)).size !== parsed.channels.length) return null;
   return { ...parsed, version: 3 } as GuildSnapshot;
 }
 
@@ -196,7 +204,7 @@ export interface RestorePreview {
 }
 
 export async function previewGuildRestore(guild: Guild, snapshot: GuildSnapshot): Promise<RestorePreview> {
-  if (snapshot.guildId !== guild.id) throw new Error("Snapshot de outro servidor.");
+  if (!normalizeSnapshot(snapshot, guild.id)) throw new Error("Snapshot inválido ou de outro servidor.");
   const journal = await readJournal(snapshot);
   await guild.roles.fetch();
   await guild.channels.fetch();
@@ -218,7 +226,7 @@ export interface RestoreReport {
 }
 
 export async function restoreGuildSnapshot(guild: Guild, snapshot: GuildSnapshot): Promise<RestoreReport> {
-  if (snapshot.guildId !== guild.id) throw new Error("Snapshot de outro servidor.");
+  if (!normalizeSnapshot(snapshot, guild.id)) throw new Error("Snapshot inválido ou de outro servidor.");
   return withGuildLock(guild, () => restoreSnapshotUnlocked(guild, snapshot));
 }
 async function restoreSnapshotUnlocked(guild: Guild, snapshot: GuildSnapshot): Promise<RestoreReport> {
@@ -301,11 +309,6 @@ async function restoreSnapshotUnlocked(guild: Guild, snapshot: GuildSnapshot): P
 
   for (const saved of snapshot.channels.filter((channel) => channel.type === ChannelType.GuildCategory)) await createOne(saved);
   for (const saved of snapshot.channels.filter((channel) => channel.type !== ChannelType.GuildCategory)) await createOne(saved);
-
-  const everyone = guild.roles.everyone;
-  if (everyone.permissions.has(PermissionFlagsBits.Administrator)) {
-    await everyone.setPermissions(everyone.permissions.remove(PermissionFlagsBits.Administrator), "Shield: proteção do @everyone").catch(() => undefined);
-  }
 
   return { rolesCreated, channelsCreated, skipped };
 }
