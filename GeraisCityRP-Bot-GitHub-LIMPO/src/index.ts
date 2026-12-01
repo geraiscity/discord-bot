@@ -39,7 +39,7 @@ import express from "express";
 import { buildMediaPromo } from "./media-promo.js";
 import { GeraisShield, isDangerousSelfRole, securityEnvironment } from "./security.js";
 import { getMediaPromoInfo, type MediaPromoKind } from "./media-promo-utils.js";
-import { commandDefinitions } from "./commands.js";
+import { commandDefinitions, commandPermissions } from "./commands.js";
 import { syncBotCommands, type RegisteredGlobalCommand } from "./command-sync.js";
 import { colorFromOption, config } from "./config.js";
 import { buildTicketTopic, parseTicketTopic, type TicketMeta } from "./ticket-meta.js";
@@ -468,10 +468,8 @@ function canManageTicketMembers(guild: NonNullable<Interaction["guild"]>, userId
 }
 
 function canUseAdminPanel(interaction: ChatInputCommandInteraction | ButtonInteraction): boolean {
-  if (!interaction.guild) return false;
-  if (shield.isOwner(interaction.user.id) || interaction.guild.ownerId === interaction.user.id) return true;
-  if (interaction.memberPermissions?.has(PermissionFlagsBits.ManageGuild)) return true;
-  return isTicketStaff(interaction.guild, interaction.user.id);
+  if (!interaction.guild || !shield.isTargetGuild(interaction.guild.id)) return false;
+  return shield.isOwner(interaction.user.id) || interaction.guild.ownerId === interaction.user.id || Boolean(interaction.memberPermissions?.has(PermissionFlagsBits.ManageGuild));
 }
 
 function parseUserReference(value: string): string | null {
@@ -929,7 +927,7 @@ async function toggleRole(
   }
 
   const member = await interaction.guild.members.fetch(interaction.user.id);
-  const role = await interaction.guild.roles.fetch(roleId);
+  const role = await interaction.guild.roles.fetch(roleId, { force: true });
 
   if (!role) {
     await respond(interaction, {
@@ -1000,9 +998,18 @@ function roleIdsFromPanelMessage(message: Message): string[] {
 }
 
 async function handleInteraction(interaction: Interaction) {
+  if (interaction.guildId && (config.guildId ? interaction.guildId !== config.guildId : !shield.isTargetGuild(interaction.guildId))) {
+    if (interaction.isRepliable()) await interaction.reply({ content: "Este recurso está indisponível neste servidor.", ephemeral: true });
+    return;
+  }
   if (interaction.isChatInputCommand()) {
     if (config.guildId && interaction.guildId !== config.guildId) {
       await interaction.reply({ content: "Este comando está indisponível neste servidor.", ephemeral: true });
+      return;
+    }
+    const required = Object.hasOwn(commandPermissions, interaction.commandName) ? commandPermissions[interaction.commandName] : undefined;
+    if (!interaction.guild || (required !== undefined && !interaction.memberPermissions?.has(required))) {
+      await interaction.reply({ content: "Você não possui a permissão necessária para este comando.", ephemeral: true });
       return;
     }
     // Nunca usar permissões do Discord como substituto para a conferência do ID.
@@ -1152,7 +1159,7 @@ async function handleInteraction(interaction: Interaction) {
 
       const uniqueRoleIds = [...new Set(roleIds)];
       const roles = (
-        await Promise.all(uniqueRoleIds.map((roleId) => interaction.guild!.roles.fetch(roleId)))
+        await Promise.all(uniqueRoleIds.map((roleId) => interaction.guild!.roles.fetch(roleId, { force: true })))
       ).filter((role): role is NonNullable<typeof role> => Boolean(role));
 
       if (roles.length !== uniqueRoleIds.length) {
@@ -1267,6 +1274,10 @@ async function handleInteraction(interaction: Interaction) {
         return;
       }
 
+      if (!interaction.memberPermissions?.has(PermissionFlagsBits.ManageMessages) || (shield.shouldRestrictCommand("anunciar") && !shield.isOwner(interaction.user.id))) {
+        await interaction.editReply("Sua autorização para publicar anúncios não está mais ativa.");
+        return;
+      }
       const key = announcementKey(interaction.guild.id, interaction.user.id);
       const pending = pendingAnnouncements.get(key);
       pendingAnnouncements.delete(key);
@@ -1667,7 +1678,8 @@ async function handleInteraction(interaction: Interaction) {
   if (interaction.customId.startsWith("role_toggle:")) {
     const parts = interaction.customId.split(":");
     const roleId = parts.length === 2 ? parts[1] : parts[2];
-    if (roleId) await toggleRole(interaction, roleId);
+    if (roleId && interaction.message.author.id === client.user?.id && roleIdsFromPanelMessage(interaction.message).includes(roleId)) await toggleRole(interaction, roleId);
+    else await interaction.editReply("Este painel de cargos não é válido.");
     return;
   }
 
