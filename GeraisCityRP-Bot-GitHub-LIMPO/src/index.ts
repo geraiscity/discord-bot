@@ -44,6 +44,7 @@ import { commandDefinitions, commandPermissions } from "./commands.js";
 import { syncBotCommands, type RegisteredGlobalCommand } from "./command-sync.js";
 import { colorFromOption, config } from "./config.js";
 import { checkConfiguration } from "./config-check.js";
+import { inspectGuildConfiguration, type LogDestination } from "./deployment-check.js";
 import { buildTicketTopic, parseTicketTopic, type TicketMeta } from "./ticket-meta.js";
 import {
   MAX_ANNOUNCEMENT_IMAGE_BYTES,
@@ -1793,6 +1794,32 @@ client.once(Events.ClientReady, async (readyClient) => {
     if (guildIds.length !== 1) {
       console.error("[COMANDOS] Defina um único servidor autorizado; sincronização cancelada.");
       return;
+    }
+
+    const deploymentGuild = readyClient.guilds.cache.get(guildIds[0]);
+    if (deploymentGuild) {
+      const destinations: LogDestination[] = [
+        { name: "Logs gerais", id: process.env.GERAIS_LOG_CHANNEL_ID?.trim() || process.env.TICKET_LOG_CHANNEL_ID?.trim() || "" },
+        { name: "Segurança", id: shield.panelState().logChannelId || "" },
+        ...ticketTypes.map(type => ({ name: "Histórico de " + type.id, id: ticketLogChannelId(type.id), transcript: true })),
+        ...["CHANNELS", "ROLES", "MODERATION", "MEMBERS", "SYSTEM", "SECURITY", "RATINGS"].flatMap(category => {
+          const id = process.env[`AUDIT_${category}_CHANNEL_ID`]?.trim();
+          return id ? [{ name: "Auditoria " + category, id }] : [];
+        }),
+      ];
+      const citizenIds = (process.env.CITIZEN_ROLE_IDS ?? "").split(",").map(id => id.trim()).filter(Boolean);
+      try {
+        const issues = await inspectGuildConfiguration(deploymentGuild, destinations,
+          [...new Set([...config.moderationRoleIds, ...moderationRoleIds(deploymentGuild)])], config.ticketCategoryId, citizenIds);
+        for (const issue of issues) {
+          if (issue.level === "error") console.error("[PRÉ-VALIDAÇÃO]", issue.message);
+          else console.warn("[PRÉ-VALIDAÇÃO]", issue.message);
+        }
+        if (!issues.length) console.log("[PRÉ-VALIDAÇÃO] Canais e permissões inspecionados sem inconsistências detectadas.");
+        if (!citizenIds.length) console.warn("[PRÉ-VALIDAÇÃO] CITIZEN_ROLE_IDS ausente; visibilidade específica do cargo Cidadão não verificada.");
+      } catch {
+        console.warn("[PRÉ-VALIDAÇÃO] Não foi possível concluir a inspeção de canais e cargos.");
+      }
     }
 
     const result = await syncBotCommands({
