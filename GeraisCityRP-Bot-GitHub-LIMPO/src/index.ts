@@ -46,6 +46,7 @@ import { buildTicketTopic, parseTicketTopic, type TicketMeta } from "./ticket-me
 import {
   MAX_ANNOUNCEMENT_IMAGE_BYTES,
   MAX_ANNOUNCEMENT_MEDIA_BYTES,
+  MAX_ANNOUNCEMENT_TOTAL_BYTES,
   MAX_ANNOUNCEMENT_MEDIA_ITEMS,
   announcementImageName,
   announcementMediaName,
@@ -141,6 +142,38 @@ type PendingAnnouncement = {
 };
 
 const pendingAnnouncements = new Map<string, PendingAnnouncement>();
+const ANNOUNCEMENT_TTL_MS = 10 * 60_000;
+const MAX_PENDING_ANNOUNCEMENTS = 200;
+const announcementCleanup = setInterval(() => {
+  const cutoff = Date.now() - ANNOUNCEMENT_TTL_MS;
+  for (const [key, pending] of pendingAnnouncements) if (pending.createdAt <= cutoff) pendingAnnouncements.delete(key);
+}, 60_000);
+announcementCleanup.unref();
+
+async function readBoundedAttachment(response: Response, maxBytes: number): Promise<Buffer> {
+  const declared = Number(response.headers.get("content-length"));
+  if (maxBytes < 1 || declared > maxBytes) {
+    await response.body?.cancel().catch(() => undefined);
+    throw new Error("O arquivo ultrapassa o limite permitido.");
+  }
+  if (!response.body) throw new Error("Não foi possível ler o arquivo.");
+  const reader = response.body.getReader();
+  const chunks: Buffer[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) throw new Error("O arquivo ultrapassa o limite permitido.");
+      chunks.push(Buffer.from(value));
+    }
+    return Buffer.concat(chunks, total);
+  } catch (error) {
+    await reader.cancel().catch(() => undefined);
+    throw error;
+  } finally { reader.releaseLock(); }
+}
 
 function announcementKey(guildId: string, userId: string): string {
   return `${guildId}:${userId}`;
@@ -1035,6 +1068,10 @@ async function handleInteraction(interaction: Interaction) {
       if (!(await ensureChannelAccess(interaction, targetChannel, true))) return;
 
       const key = announcementKey(interaction.guild.id, interaction.user.id);
+      if (!pendingAnnouncements.has(key) && pendingAnnouncements.size >= MAX_PENDING_ANNOUNCEMENTS) {
+        await interaction.reply({ content: "Há muitos anúncios em preparação. Tente novamente em instantes.", ephemeral: true });
+        return;
+      }
       pendingAnnouncements.set(key, {
         guildId: interaction.guild.id,
         channelId: targetChannel.id,
@@ -1044,10 +1081,6 @@ async function handleInteraction(interaction: Interaction) {
         roleId: interaction.options.getRole("mencao")?.id ?? null,
         createdAt: Date.now(),
       });
-      setTimeout(() => {
-        const current = pendingAnnouncements.get(key);
-        if (current && Date.now() - current.createdAt >= 10 * 60_000) pendingAnnouncements.delete(key);
-      }, 10 * 60_000).unref();
 
       await interaction.showModal(announcementMediaModal());
       return;
@@ -1098,7 +1131,7 @@ async function handleInteraction(interaction: Interaction) {
           console.log(`[TICKET-DEBUG] Baixando anexo ${image.name} (${image.size} bytes).`);
           const response = await fetch(image.url, { signal: AbortSignal.timeout(12_000) });
           if (!response.ok) throw new Error(`Não foi possível obter ${image.name}.`);
-          const bytes = Buffer.from(await response.arrayBuffer());
+          const bytes = await readBoundedAttachment(response, MAX_ANNOUNCEMENT_IMAGE_BYTES);
           if (bytes.byteLength > MAX_ANNOUNCEMENT_IMAGE_BYTES) throw new Error(`${image.name} ultrapassou 8 MB.`);
           const baseName = announcementImageName(image.name, false);
           const name = image.id === panelThumbnail?.id ? `thumb_${baseName}` : `banner_${baseName}`;
@@ -1281,7 +1314,7 @@ async function handleInteraction(interaction: Interaction) {
       const key = announcementKey(interaction.guild.id, interaction.user.id);
       const pending = pendingAnnouncements.get(key);
       pendingAnnouncements.delete(key);
-      if (!pending || Date.now() - pending.createdAt > 10 * 60_000) {
+      if (!pending || Date.now() - pending.createdAt > ANNOUNCEMENT_TTL_MS) {
         await interaction.editReply("Este anúncio expirou. Execute `/anunciar` novamente.");
         return;
       }
@@ -1307,14 +1340,19 @@ async function handleInteraction(interaction: Interaction) {
         return;
       }
 
+      if (media.reduce((total, file) => total + file.size, 0) > MAX_ANNOUNCEMENT_TOTAL_BYTES) {
+        await interaction.editReply(`As mídias juntas podem ter até ${MAX_ANNOUNCEMENT_TOTAL_BYTES / 1024 / 1024} MB por anúncio.`);
+        return;
+      }
+      let totalDownloaded = 0;
       const uploads: AttachmentBuilder[] = [];
       const uploadedNames: string[] = [];
       try {
         for (const [index, file] of media.entries()) {
           const response = await fetch(file.url, { signal: AbortSignal.timeout(20_000) });
           if (!response.ok) throw new Error(`Não foi possível obter ${file.name} (${response.status}).`);
-          const bytes = Buffer.from(await response.arrayBuffer());
-          if (bytes.byteLength > MAX_ANNOUNCEMENT_MEDIA_BYTES) throw new Error(`${file.name} ultrapassou 20 MB.`);
+          const bytes = await readBoundedAttachment(response, Math.min(MAX_ANNOUNCEMENT_MEDIA_BYTES, MAX_ANNOUNCEMENT_TOTAL_BYTES - totalDownloaded));
+          totalDownloaded += bytes.byteLength;
           const safeName = `${index + 1}_${announcementMediaName(file.name)}`;
           uploads.push(new AttachmentBuilder(bytes, { name: safeName }));
           uploadedNames.push(safeName);
@@ -1772,6 +1810,7 @@ client.on(Events.ChannelCreate, (channel) => {
 });
 client.on(Events.ChannelDelete, (channel) => {
   if (channel.isDMBased()) return;
+  shield.forgetChannel(channel.id);
   void shield.destructiveAction(channel.guild, AuditLogEvent.ChannelDelete, channel.id, "exclusão de canal")
     .catch((error) => console.error("Gerais Shield Final/exclusão de canal:", error));
 });
