@@ -44,6 +44,10 @@ export function validOAuthRedirect(value: string): boolean {
   } catch { return false; }
 }
 
+export function oauthVerificationRequested(): boolean {
+  return Boolean(oauthVerificationEnvironment.redirectUri || oauthVerificationEnvironment.stateSecret);
+}
+
 export function oauthVerificationConfigured(): boolean {
   const env = oauthVerificationEnvironment;
   return Boolean(
