@@ -8,7 +8,7 @@ import { getRecentRobloxEvents, getRobloxBridgeStats, robloxBridgeConfigured } f
 import { parseTicketTopic } from "./ticket-meta.js";
 
 import { adminNavigation, securityNavigation, securityLabels, type AdminSection, type SecuritySection } from "./admin-menu.js";
-import { cachedPersistenceMode } from "./persistence.js";
+import { cachedPersistenceMode, persistenceQueueStats } from "./persistence.js";
 export type { AdminSection } from "./admin-menu.js";
 
 export type SecurityPanelState = {
@@ -17,17 +17,13 @@ export type SecurityPanelState = {
   safeMode: boolean;
   automationApproved: boolean;
   maintenance: boolean;
+  backupFailure: boolean;
+  lastBackupAt: number | null;
   logChannelId: string | null;
   incidentCount: number;
   allowedBotCount: number;
   trustedAdminCount: number;
 };
-
-function uptimeText(seconds: number): string {
-  const hours = Math.floor(seconds / 3600);
-  const minutes = Math.floor((seconds % 3600) / 60);
-  return `${hours}h ${minutes}min`;
-}
 
 function ticketCounts(guild: Guild): { open: number; claimed: number; purchases: number } {
   let open = 0;
@@ -57,7 +53,7 @@ export function buildAdminSecurityConfigPanel(guild: Guild, state: SecurityPanel
   if (section === "incidents") embed.addFields(
     { name: "Incidentes", value: String(state.incidentCount), inline: true },
     { name: "Canal", value: state.logChannelId ? `<#${state.logChannelId}>` : "Não configurado", inline: true });
-  if (section === "backup") embed.setDescription("Gerencie os backups da estrutura do servidor.");
+  if (section === "backup") embed.addFields({name:"Último backup identificado",value:state.lastBackupAt ? `<t:${Math.floor(state.lastBackupAt/1000)}:R>` : "Ainda não consultado"},{name:"Diagnóstico",value:state.backupFailure?"Falha detectada no backup automático":"Nenhuma falha automática observada nesta sessão"});
   if (section === "authorizations") embed.addFields(
     { name: "Bots permitidos", value: String(state.allowedBotCount), inline: true },
     { name: "Equipe confiável", value: String(state.trustedAdminCount), inline: true });
@@ -73,12 +69,12 @@ export async function buildAdminPanel(
 ) {
   const bridge = getRobloxBridgeStats();
   const tickets = ticketCounts(guild);
-  const persistence = cachedPersistenceMode() === "postgresql" ? "PostgreSQL" : "Arquivo local";
+  const queue = persistenceQueueStats();
+  const persistence = cachedPersistenceMode() === "postgresql" ? "PostgreSQL" : process.env.DATABASE_URL?.trim() ? "Banco indisponível — fila local" : "Arquivo local";
 
   if (section === "roblox") {
     const embed = new EmbedBuilder()
       .setColor(0x3498db)
-      .setAuthor({ name: "CONTROL CENTER" })
       .setTitle("🎮 Roblox Bridge")
       .setDescription("Visão operacional da comunicação Roblox → Bot.")
       .addFields(
@@ -105,13 +101,12 @@ export async function buildAdminPanel(
       : "Nenhum evento Roblox recebido desde que o bot ligou.";
     const embed = new EmbedBuilder()
       .setColor(0x5865f2)
-      .setAuthor({ name: "LOG CENTER" })
       .setTitle("📋 Eventos recentes")
       .setDescription(lines.slice(0, 3900))
       .addFields(
         { name: "Logs gerais", value: process.env.GERAIS_LOG_CHANNEL_ID ? `<#${process.env.GERAIS_LOG_CHANNEL_ID}>` : "Não configurado", inline: true },
-        { name: "security-alerts", value: process.env.SECURITY_ALERT_CHANNEL_ID ? `<#${process.env.SECURITY_ALERT_CHANNEL_ID}>` : process.env.SECURITY_LOG_CHANNEL_ID ? `<#${process.env.SECURITY_LOG_CHANNEL_ID}>` : "Não configurado", inline: true },
-        { name: "transcripts", value: process.env.TRANSCRIPT_CHANNEL_ID ? `<#${process.env.TRANSCRIPT_CHANNEL_ID}>` : process.env.TICKET_LOG_CHANNEL_ID ? `<#${process.env.TICKET_LOG_CHANNEL_ID}>` : "Não configurado", inline: true },
+        { name: "Segurança", value: securityState?.logChannelId ? `<#${securityState.logChannelId}>` : "Não configurado", inline: true },
+        { name: "Históricos", value: process.env.TRANSCRIPT_CHANNEL_ID ? `<#${process.env.TRANSCRIPT_CHANNEL_ID}>` : process.env.TICKET_LOG_CHANNEL_ID ? `<#${process.env.TICKET_LOG_CHANNEL_ID}>` : "Não configurado", inline: true },
       )
       .setTimestamp();
     return { embeds: [embed], components: adminNavigation(section) };
@@ -120,13 +115,12 @@ export async function buildAdminPanel(
   if (section === "tickets") {
     const embed = new EmbedBuilder()
       .setColor(0xfee75c)
-      .setAuthor({ name: "CONTROL CENTER" })
       .setTitle("🎫 Tickets")
       .addFields(
         { name: "Abertos", value: String(tickets.open), inline: true },
         { name: "Assumidos", value: String(tickets.claimed), inline: true },
         { name: "Compras", value: String(tickets.purchases), inline: true },
-        { name: "Transcripts", value: process.env.TRANSCRIPT_CHANNEL_ID ? `<#${process.env.TRANSCRIPT_CHANNEL_ID}>` : process.env.TICKET_LOG_CHANNEL_ID ? `<#${process.env.TICKET_LOG_CHANNEL_ID}>` : "Canal não configurado", inline: false },
+        { name: "Históricos", value: process.env.TRANSCRIPT_CHANNEL_ID ? `<#${process.env.TRANSCRIPT_CHANNEL_ID}>` : process.env.TICKET_LOG_CHANNEL_ID ? `<#${process.env.TICKET_LOG_CHANNEL_ID}>` : "Canal não configurado", inline: false },
       )
       .setDescription("Use `/painel ticket` para publicar o painel visual. A categoria **Compras** já faz parte da central.")
       .setTimestamp();
@@ -150,15 +144,15 @@ export async function buildAdminPanel(
 
   const embed = new EmbedBuilder()
     .setColor(0xFFD700)
-    .setTitle("Painel Administrativo")
+    .setTitle("Central Administrativa")
     .setDescription("Central privada. Selecione uma categoria abaixo.")
     .addFields(
       { name: "Bot", value: client.isReady() ? `🟢 Online • ${client.ws.ping}ms` : "🔴 Desconectado", inline: true },
-      { name: "Uptime", value: uptimeText(Math.floor(process.uptime())), inline: true },
-      { name: "Persistência", value: persistence, inline: true },
-      { name: "Roblox Bridge", value: robloxBridgeConfigured() ? `🟢 ${bridge.received} eventos` : "🟡 Aguardando configuração", inline: true },
+      { name: "Segurança", value: securityState?.enabled ? securityState.mode === "proteger" ? "Monitoramento + intervenções" : "Monitoramento / somente alertas" : "Configuração pendente", inline: true },
+      { name: "Persistência", value: persistence + (queue.rejectedWrites ? ` • ${queue.rejectedWrites} recusas` : ""), inline: true },
+
       { name: "Tickets abertos", value: String(tickets.open), inline: true },
-      { name: "Alertas Roblox", value: String(bridge.securityAlerts + bridge.economyAlerts), inline: true },
+
     )
     .setFooter({ text: "Administração integrada" })
     .setTimestamp();
