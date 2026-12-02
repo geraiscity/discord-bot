@@ -20,6 +20,7 @@ export async function inspectGuildConfiguration(
     [PermissionFlagsBits.ManageRoles, "Gerenciar cargos"],
     [PermissionFlagsBits.ModerateMembers, "Moderar membros"],
     [PermissionFlagsBits.KickMembers, "Expulsar membros"],
+    [PermissionFlagsBits.BanMembers, "Banir membros"],
     [PermissionFlagsBits.ManageGuild, "Gerenciar servidor"],
     [PermissionFlagsBits.ManageWebhooks, "Gerenciar webhooks"],
     [PermissionFlagsBits.ManageMessages, "Gerenciar mensagens"],
@@ -29,6 +30,7 @@ export async function inspectGuildConfiguration(
   if (!staffIds.length) add("warning", "Nenhum cargo de atendimento identificado.");
   for (const id of staffIds) {
     if (id === guild.id || !roles.has(id)) add("error", "Cargo de atendimento inválido: " + id);
+    if (citizenIds.includes(id)) add("error", "Cargo Cidadão também foi configurado como equipe: " + id);
   }
   const citizens = citizenIds.map(id => roles.get(id)).filter(role => role !== undefined);
   for (const id of citizenIds) if (id === guild.id || !roles.has(id)) add("error", "Cargo Cidadão inválido: " + id);
