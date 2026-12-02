@@ -204,9 +204,14 @@ export function flushPersistence(): Promise<void> {
     const db = await getPool();
     if (!db) return;
     await db.query("select 1");
-    for (const { name, entry } of await outbox.batch(50)) {
-      await insertEntry(db, entry);
-      await outbox.acknowledge(name);
+    // Até 50 registros por rodada, mas apenas 10 decodificados simultaneamente.
+    for (let round=0; round<5; round++) {
+      const batch=await outbox.batch(10);
+      for (const {name,entry} of batch) {
+        await insertEntry(db,entry);
+        await outbox.acknowledge(name);
+      }
+      if (batch.length<10) break;
     }
     databaseHealthy = true;
   })().catch(error => {
