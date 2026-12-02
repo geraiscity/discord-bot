@@ -5,6 +5,8 @@ import {
   ButtonBuilder,
   ButtonStyle,
   ChannelType,
+  ChannelSelectMenuBuilder,
+  type Guild,
   Client,
   Options,
   ContainerBuilder,
@@ -49,6 +51,7 @@ import { colorFromOption, config } from "./config.js";
 import { checkConfiguration } from "./config-check.js";
 import { inspectGuildConfiguration, type LogDestination } from "./deployment-check.js";
 import { privateLogVisibility } from "./log-privacy.js";
+import { PermissionManager } from "./permission-manager.js";
 import { buildTicketTopic, parseTicketTopic, type TicketMeta } from "./ticket-meta.js";
 import {
   MAX_ANNOUNCEMENT_IMAGE_BYTES,
@@ -1037,6 +1040,20 @@ function roleIdsFromPanelMessage(message: Message): string[] {
 }
 
 const adminConfirmations = new AdminConfirmations();
+const permissionManager = new PermissionManager();
+async function permissionContext(guild: Guild) {
+  const verification = await loadVerificationConfig();
+  if(!verification?.enabled || verification.guildId!==guild.id)throw Error("Configure primeiro o painel de verificação e o cargo Cidadão.");
+  const protectedIds = [...deploymentDestinations().map(d=>d.id), ...securityEnvironment.protectedChannelIds, config.ticketCategoryId??"", verification.channelId,
+    ...Object.entries(process.env).filter(([key])=>/^(?:ROBLOX_.*(?:CHANNEL_ID)|TRANSCRIPT_CHANNEL_ID|TICKET_CATEGORY_ID)$/.test(key)).map(([,value])=>value?.trim()??"")].filter(Boolean);
+  // Também protege a categoria de tickets escolhida por nome.
+  for(const channel of guild.channels.cache.values())if(channel.type===ChannelType.GuildCategory&&config.ticketCategoryName&&channel.name.toLowerCase()===config.ticketCategoryName.toLowerCase())protectedIds.push(channel.id);
+  return {citizenId:verification.roleId,verificationChannelId:verification.channelId,protectedIds,staffIds:moderationRoleIds(guild),safeCitizen:(role: import("discord.js").Role)=>!isDangerousSelfRole(role)};
+}
+function permissionSelect(mode:"apply"|"restore") {
+  return new ModalBuilder().setCustomId("shield_permission_select:"+mode).setTitle(mode==="apply"?"Restringir categoria":"Recuperar permissões")
+    .addLabelComponents(new LabelBuilder().setLabel("Categoria escolhida").setChannelSelectMenuComponent(new ChannelSelectMenuBuilder().setCustomId("category").setChannelTypes(ChannelType.GuildCategory).setMinValues(1).setMaxValues(1).setRequired(true)));
+}
 function sensitiveConfirmation(guildId:string,userId:string,action:string,targetId?:string) {
   const nonce=adminConfirmations.create({guildId,userId,action,targetId});
   if(!nonce) return {content:"Há muitas confirmações abertas. Tente novamente.",components:[]};
@@ -1431,6 +1448,23 @@ async function handleInteraction(interaction: Interaction) {
       finally { openingTickets.delete(key); }
       return;
     }
+    if (interaction.customId.startsWith("shield_permission_select:")) {
+      if(!interaction.guild||!shield.isOwner(interaction.user.id)){await interaction.reply({content:"Controle exclusivo do proprietário.",ephemeral:true});return;}
+      await interaction.deferReply({ephemeral:true});
+      try {
+        const mode=interaction.customId.split(":")[1];
+        if(mode!=="apply"&&mode!=="restore")throw Error("Ação inválida.");
+        const selected=interaction.fields.getSelectedChannels("category",true,[ChannelType.GuildCategory]);
+        if(selected.size!==1)throw Error("Escolha uma categoria.");
+        const preview=await permissionManager.preview(interaction.guild,interaction.user.id,selected.firstKey()!,await permissionContext(interaction.guild),mode);
+        const embed=new EmbedBuilder().setColor(0xfee75c).setTitle(mode==="apply"?"Prévia de restrição":"Prévia de recuperação")
+          .setDescription(`Categoria: **${preview.categoryName}**\nCargo: **${preview.citizenName}**\n${mode==="apply"?"@everyone: negar Ver canal. Cidadão: permitir Ver canal. Demais permissões preservadas.":"Repor a lista exata de permissões anterior, inclusive eventual acesso público."}\n\nCanais sincronizados (${preview.childNames.length}):\n${preview.childNames.join("\n").slice(0,2900)}`)
+          .setFooter({text:"Confirmação única • 2 minutos • nenhuma alteração feita"});
+        const row=new ActionRowBuilder<ButtonBuilder>().addComponents(new ButtonBuilder().setCustomId("shield_permission_confirm:"+preview.nonce).setLabel(mode==="apply"?"Aplicar":"Restaurar").setStyle(ButtonStyle.Danger),new ButtonBuilder().setCustomId("shield_permission_cancel:"+preview.nonce).setLabel("Cancelar").setStyle(ButtonStyle.Secondary));
+        await interaction.editReply({embeds:[embed],components:[row],allowedMentions:{parse:[]}});
+      } catch(error){await interaction.editReply(error instanceof Error?error.message:"Não foi possível gerar a prévia.");}
+      return;
+    }
     if (interaction.customId.startsWith("shield_cfg_")) {
       if (!interaction.guild) {
         await interaction.reply({ content: "Este controle só funciona dentro do servidor.", ephemeral: true });
@@ -1563,6 +1597,19 @@ async function handleInteraction(interaction: Interaction) {
     await interaction.update(await buildAdminPanel(client, interaction.guild, section, shield.panelState(), section === "performance" ? panelResourceStats() : undefined)); return;
   }
 
+  if(interaction.isButton()&&(interaction.customId.startsWith("shield_permission_confirm:")||interaction.customId.startsWith("shield_permission_cancel:"))){
+    if(!interaction.guild||!shield.isOwner(interaction.user.id)){await interaction.reply({content:"Controle exclusivo do proprietário.",ephemeral:true});return;}
+    const nonce=interaction.customId.split(":")[1]??"";
+    if(interaction.customId.startsWith("shield_permission_cancel:")){permissionManager.cancel(interaction.guild.id,interaction.user.id,nonce);await interaction.update({content:"Prévia cancelada. Nenhuma alteração aplicada.",embeds:[],components:[]});return;}
+    await interaction.deferUpdate();
+    let outcome:string;
+    try{outcome=await permissionManager.confirm(interaction.guild,interaction.user.id,nonce,await permissionContext(interaction.guild));}
+    catch(error){outcome=error instanceof Error?error.message:"Operação interrompida. Confira a categoria.";}
+    await interaction.editReply({content:outcome,embeds:[],components:[],allowedMentions:{parse:[]}});
+    void shield.auditPanelAction(interaction.guild,interaction.user.id,"permission_category",outcome).catch(()=>undefined);
+    return;
+  }
+
   if (interaction.isButton() && (interaction.customId.startsWith("admin_confirm:") || interaction.customId.startsWith("admin_cancel:"))) {
     if(!interaction.guild || !shield.isOwner(interaction.user.id)) {await interaction.reply({content:"Controle exclusivo do proprietário.",ephemeral:true});return;}
     const nonce=interaction.customId.split(":")[1]??"";
@@ -1659,6 +1706,28 @@ async function handleInteraction(interaction: Interaction) {
       await interaction.reply({content:"Confirmação antiga. Abra novamente o menu de backup.",ephemeral:true});return;
     }
 
+    if(action==="permission_preview"||action==="permission_restore"){
+      await interaction.showModal(permissionSelect(action==="permission_preview"?"apply":"restore"));return;
+    }
+    if(action==="permission_scan"){
+      await interaction.deferReply({ephemeral:true});
+      const release=deploymentCheckWork.acquire();
+      if(!release){await interaction.editReply("Outra inspeção está em andamento.");return;}
+      try{
+        const [channels,roles]=await Promise.all([interaction.guild.channels.fetch(),interaction.guild.roles.fetch()]);
+        const ids=shield.citizenRoleIds(interaction.guild.id);
+        const citizen=ids.length===1?roles.get(ids[0]):null;
+        const lines=[...channels.values()].filter(c=>c?.type===ChannelType.GuildCategory).map(c=>{
+          if(c?.type!==ChannelType.GuildCategory)return "";
+          const children=[...channels.values()].filter(ch=>ch?.parentId===c.id);
+          const publicChildren=children.filter(ch=>ch?.permissionsFor(interaction.guild!.roles.everyone)?.has(PermissionFlagsBits.ViewChannel)).length;
+          const unsynced=children.filter(ch=>!ch||!("permissionsLocked" in ch)||ch.permissionsLocked!==true).length;
+          return `${c.name}: ${publicChildren}/${children.length} públicos • ${unsynced} não sincronizados • Cidadão: ${citizen?(c.permissionsFor(citizen)?.has(PermissionFlagsBits.ViewChannel)?"sim":"não"):"não identificado"}`;
+        });
+        const report=lines.join("\n");
+        await interaction.editReply({content:"Análise de categorias (somente leitura). Público = acesso de @everyone; não prova ausência de outras exceções. Nenhuma permissão alterada.",files:[new AttachmentBuilder(Buffer.from(report||"Nenhuma categoria encontrada."),{name:"categorias-permissoes.txt"})],allowedMentions:{parse:[]}});
+      }finally{release();}return;
+    }
     if (action === "deployment_check") {
       await interaction.deferReply({ephemeral:true});
       const release = deploymentCheckWork.acquire();
