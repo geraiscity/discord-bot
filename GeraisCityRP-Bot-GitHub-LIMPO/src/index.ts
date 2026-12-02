@@ -175,6 +175,7 @@ announcementCleanup.unref();
 
 const mediaWork = new WorkLimit(1);
 const archiveWork = new WorkLimit(2);
+const deploymentCheckWork = new WorkLimit(1);
 function panelResourceStats() { return { "Mídia":mediaWork.stats(), "Históricos":archiveWork.stats(), "Verificação":verificationResourceStats(), ...shield.resourceStats() }; }
 const readBoundedAttachment = readBoundedBody;
 
@@ -1660,13 +1661,18 @@ async function handleInteraction(interaction: Interaction) {
 
     if (action === "deployment_check") {
       await interaction.deferReply({ephemeral:true});
+      const release = deploymentCheckWork.acquire();
+      if (!release) { await interaction.editReply("Já existe uma inspeção de canais e cargos em andamento."); return; }
+      try {
       const issues = await inspectGuildConfiguration(interaction.guild, deploymentDestinations(), [...new Set([...config.moderationRoleIds, ...moderationRoleIds(interaction.guild)])], config.ticketCategoryId, shield.citizenRoleIds(interaction.guild.id));
       const errors=issues.filter(i=>i.level==="error").length;
       const warnings=issues.length-errors;
       const detail=issues.slice(0,20).map(i=>(i.level==="error"?"Erro: ":"Aviso: ")+i.message).join("\n").slice(0,3500);
       const embed=new EmbedBuilder().setColor(errors?0xed4245:warnings?0xfee75c:0x57f287).setTitle("Validação da configuração").setDescription(detail||"Nenhuma inconsistência detectada nas verificações executadas.").addFields({name:"Resultado",value:`${errors} erros • ${warnings} avisos`},{name:"Escopo",value:shield.citizenRoleIds(interaction.guild.id).length?"Cargos Cidadão conhecidos; combinações individuais ainda precisam de teste.":"Cargo Cidadão não identificado. Configure a verificação ou CITIZEN_ROLE_IDS."}).setTimestamp();
       if(issues.length>20)embed.addFields({name:"Limite",value:"Exibidos os primeiros 20 apontamentos."});
-      await interaction.editReply({embeds:[embed],allowedMentions:{parse:[]}});return;
+      await interaction.editReply({embeds:[embed],allowedMentions:{parse:[]}});
+      } finally { release(); }
+      return;
     }
     const directActions = new Set([
       "status", "incidents", "snapshot_create", "snapshot_preview", "release", "test",
