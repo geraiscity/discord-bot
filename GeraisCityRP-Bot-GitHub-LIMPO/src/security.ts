@@ -266,6 +266,10 @@ export class GeraisShield {
       automationApproved: this.automaticApproved,
       maintenance: securityEnvironment.maintenance,
       backupFailure: this.backupFailure,
+      antiCopy: securityEnvironment.antiCopy,
+      autoSnapshots: securityEnvironment.autoSnapshots,
+      autoRestore: securityEnvironment.autoRestore,
+      strictTicketAcl: securityEnvironment.strictTicketAcl,
       lastBackupAt: this.lastBackupAt,
       logChannelId: this.logChannelId || null,
       incidentCount: this.incidents.length,
@@ -334,6 +338,7 @@ export class GeraisShield {
     if (["toggle", "mode", "safe"].includes(action)) return { content: "O monitoramento do Shield é permanente. Use o novo painel." };
 
     if (action === "protection_confirm") {
+      if (this.automaticApproved) return { content: "A proteção automática já foi aprovada. Consulte o diagnóstico." };
       if (!this.enabled) return { content: "A configuração do proprietário ainda não está válida." };
       if (securityEnvironment.maintenance) return { content: "Manutenção definida no host. Revise SECURITY_MAINTENANCE e SECURITY_MODE antes de concluir." };
       if (this.activatingProtection) return { content: "Já existe uma validação de proteção em andamento." };
@@ -497,8 +502,8 @@ export class GeraisShield {
       const current = await loadVerificationConfig();
       const minDays = params.minAccountDays ?? effectiveMinAccountDays(current);
       if (!Number.isInteger(minDays) || minDays < 1 || minDays > 3650) return { content: "Idade mínima deve ser de 1 a 3650 dias." };
-      const channel = await guild.channels.fetch(channelId).catch(() => null);
-      const role = await guild.roles.fetch(roleId).catch(() => null);
+      const channel = await guild.channels.fetch(channelId, { force: true }).catch(() => null);
+      const role = await guild.roles.fetch(roleId, { force: true }).catch(() => null);
       if (!channel || channel.type !== ChannelType.GuildText) return { content: "Escolha um canal de texto válido." };
       if (!role) return { content: "Não foi possível consultar o cargo." };
       if (role.id === guild.id || role.managed || securityEnvironment.allowedTicketRoleIds.includes(role.id) || securityEnvironment.allowedTicketRoleNames.includes(role.name.toLowerCase()) || isDangerousSelfRole(role)) return { content: "Por segurança, o cargo de verificação não pode possuir permissões administrativas/moderação." };
