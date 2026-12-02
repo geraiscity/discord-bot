@@ -1,3 +1,4 @@
+import { WorkLimit } from "./resource-limits.js";
 import {
   ActionRowBuilder,
   ButtonBuilder,
@@ -195,7 +196,18 @@ export function exactEmailVerificationEnabled(): boolean {
   return oauthVerificationConfigured();
 }
 
+const verificationWork = new WorkLimit(8);
+export function verificationResourceStats() { return verificationWork.stats(); }
 export async function handleVerificationButton(interaction: ButtonInteraction): Promise<void> {
+  const release = verificationWork.acquire();
+  if (!release) {
+    await interaction.reply({content:"Muitas verificações simultâneas. Tente novamente em instantes.",ephemeral:true});
+    return;
+  }
+  try { await handleVerificationButtonBounded(interaction); } finally { release(); }
+}
+
+async function handleVerificationButtonBounded(interaction: ButtonInteraction): Promise<void> {
   if (!interaction.guild) {
     await interaction.reply({ content: "Este botão só funciona dentro do servidor.", ephemeral: true });
     return;
