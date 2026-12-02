@@ -63,6 +63,7 @@ export function buildAdminSecurityConfigPanel(guild: Guild, state: SecurityPanel
   if (section === "authorizations") embed.addFields(
     { name: "Bots permitidos", value: String(state.allowedBotCount), inline: true },
     { name: "Equipe confiável", value: String(state.trustedAdminCount), inline: true });
+  if (section === "permissions") embed.setDescription("Analise as categorias ou escolha uma categoria pública para restringir a Cidadão. Prévia, confirmação e backup obrigatórios. Canais privados e não sincronizados são preservados.");
   if (section === "verification") embed.setDescription("Configure o canal e o cargo da verificação automática.");
   return { embeds: [embed], components: securityNavigation(section, !state.automationApproved && !state.maintenance) };
 }
