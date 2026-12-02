@@ -18,6 +18,10 @@ export type SecurityPanelState = {
   automationApproved: boolean;
   maintenance: boolean;
   backupFailure: boolean;
+  antiCopy: boolean;
+  autoSnapshots: boolean;
+  autoRestore: boolean;
+  strictTicketAcl: boolean;
   lastBackupAt: number | null;
   logChannelId: string | null;
   incidentCount: number;
@@ -50,10 +54,11 @@ export function buildAdminSecurityConfigPanel(guild: Guild, state: SecurityPanel
     : state.maintenance ? "Monitoramento ativo. Intervenções em manutenção pelo host."
     : state.automationApproved ? "Monitoramento ativo. Intervenções aguardam permissões e canal privado."
     : "Monitoramento contínuo. Conclua a configuração após revisar bots autorizados e equipe confiável.");
+  if (section === "protection") embed.addFields({name:"Anti-nuke e anti-raid",value:state.enabled ? state.mode==="proteger"?"Monitoramento + intervenções condicionais":"Monitoramento / alertas":"Configuração pendente"},{name:"Anti-cópia",value:state.antiCopy?"Configurado":"Não configurado",inline:true},{name:"ACL de tickets",value:state.strictTicketAcl?"Regras estritas configuradas":"Regras estritas não configuradas",inline:true});
   if (section === "incidents") embed.addFields(
     { name: "Incidentes", value: String(state.incidentCount), inline: true },
     { name: "Canal", value: state.logChannelId ? `<#${state.logChannelId}>` : "Não configurado", inline: true });
-  if (section === "backup") embed.addFields({name:"Último backup identificado",value:state.lastBackupAt ? `<t:${Math.floor(state.lastBackupAt/1000)}:R>` : "Ainda não consultado"},{name:"Diagnóstico",value:state.backupFailure?"Falha detectada no backup automático":"Nenhuma falha automática observada nesta sessão"});
+  if (section === "backup") embed.addFields({name:"Agendamento",value:state.autoSnapshots?"Automático configurado":"Manual",inline:true},{name:"Restauração automática",value:state.autoRestore?"Configurada; sujeita a proteção ativa":"Não configurada",inline:true},{name:"Último backup identificado",value:state.lastBackupAt ? `<t:${Math.floor(state.lastBackupAt/1000)}:R>` : "Ainda não consultado"},{name:"Diagnóstico",value:state.backupFailure?"Falha detectada no backup automático":"Nenhuma falha automática observada nesta sessão"});
   if (section === "authorizations") embed.addFields(
     { name: "Bots permitidos", value: String(state.allowedBotCount), inline: true },
     { name: "Equipe confiável", value: String(state.trustedAdminCount), inline: true });
