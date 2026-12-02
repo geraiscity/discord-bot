@@ -1,3 +1,4 @@
+import { WorkLimit } from "./resource-limits.js";
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import type express from "express";
 
@@ -133,7 +134,7 @@ async function exchangeCode(code: string): Promise<string | null> {
     body,
     signal: AbortSignal.timeout(10_000),
   });
-  if (!response.ok) return null;
+  if (!response.ok) { await response.body?.cancel().catch(()=>undefined); return null; }
   const token = await response.json() as TokenResponse;
   return typeof token.access_token === "string" ? token.access_token : null;
 }
@@ -143,7 +144,7 @@ async function fetchCurrentUser(accessToken: string): Promise<DiscordOauthUser |
     headers: { Authorization: `Bearer ${accessToken}` },
     signal: AbortSignal.timeout(10_000),
   });
-  if (!response.ok) return null;
+  if (!response.ok) { await response.body?.cancel().catch(()=>undefined); return null; }
   return await response.json() as DiscordOauthUser;
 }
 
@@ -159,7 +160,7 @@ async function revokeToken(accessToken: string): Promise<void> {
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
     body,
     signal: AbortSignal.timeout(8_000),
-  }).catch(() => undefined);
+  }).then(response=>response.body?.cancel()).catch(() => undefined);
 }
 
 function htmlPage(title: string, message: string, success: boolean): string {
@@ -180,12 +181,16 @@ export function registerVerificationOAuthRoutes(
     // A validação da configuração já impedirá uso com URL inválida.
   }
 
+  const oauthWork = new WorkLimit(8);
   app.get(callbackPath, async (req, res) => {
     res.set({ "Cache-Control": "no-store", "Referrer-Policy": "no-referrer", "X-Content-Type-Options": "nosniff", "X-Frame-Options": "DENY" });
     const code = typeof req.query.code === "string" ? req.query.code : "";
     const stateValue = typeof req.query.state === "string" ? req.query.state : "";
+    const release = oauthWork.acquire();
+    if (!release) { res.set("Retry-After","5").status(503).type("html").send(htmlPage("Verificação ocupada","Tente novamente em alguns segundos.",false)); return; }
     const state = code && code.length <= 1024 ? consumeVerificationState(stateValue) : null;
     if (!code || !state) {
+      release();
       res.status(400).type("html").send(htmlPage("Verificação inválida", "A solicitação expirou ou não corresponde a uma verificação iniciada no Discord.", false));
       return;
     }
@@ -208,7 +213,7 @@ export function registerVerificationOAuthRoutes(
       console.error("Falha no OAuth2 de verificação:", error instanceof Error ? error.name : "erro desconhecido");
       res.status(500).type("html").send(htmlPage("Erro temporário", "Não foi possível finalizar a verificação agora. Tente novamente em alguns instantes.", false));
     } finally {
-      if (accessToken) void revokeToken(accessToken);
+      try { if (accessToken) await revokeToken(accessToken); } finally { release(); }
     }
   });
 }
