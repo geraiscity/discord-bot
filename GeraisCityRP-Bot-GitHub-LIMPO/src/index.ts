@@ -1043,7 +1043,8 @@ const adminConfirmations = new AdminConfirmations();
 function sensitiveConfirmation(guildId:string,userId:string,action:string,targetId?:string) {
   const nonce=adminConfirmations.create({guildId,userId,action,targetId});
   if(!nonce) return {content:"Há muitas confirmações abertas. Tente novamente.",components:[]};
-  return {content:`Confirme a ação **${action}**${targetId ? " para o ID `"+targetId+"`" : ""}. Expira em 2 minutos.`,
+  const label:Record<string,string>={protection_confirm:"Concluir proteção automática",snapshot_restore:"Restaurar estrutura do último backup",bot_add:"Autorizar bot",bot_remove:"Retirar autorização do bot",team_add:"Adicionar administrador confiável",team_remove:"Retirar administrador confiável"};
+  return {content:`Confirme a ação **${label[action]??action}**${targetId ? " para o ID `"+targetId+"`" : ""}. Expira em 2 minutos.`,
     components:[new ActionRowBuilder<ButtonBuilder>().addComponents(
       new ButtonBuilder().setCustomId("admin_confirm:"+nonce).setLabel("Confirmar").setStyle(ButtonStyle.Danger),
       new ButtonBuilder().setCustomId("admin_cancel:"+nonce).setLabel("Cancelar").setStyle(ButtonStyle.Secondary),
@@ -1614,22 +1615,11 @@ async function handleInteraction(interaction: Interaction) {
       if (state.automationApproved || state.maintenance) {
         await interaction.reply({ content: "Consulte o diagnóstico da proteção; esta configuração já foi aprovada ou está em manutenção pelo host.", ephemeral: true }); return;
       }
-      await interaction.reply({
-        content: "**Concluir configuração da proteção?** Revise a lista de bots permitidos e a equipe confiável antes de confirmar. O Shield poderá remover mensagens, restringir membros, expulsar bots não autorizados e reverter alterações conforme suas regras. A confirmação não desliga o monitoramento.",
-        components: [new ActionRowBuilder<ButtonBuilder>().addComponents(
-          new ButtonBuilder().setCustomId("admin_security:protection_confirm").setLabel("Confirmar proteção").setStyle(ButtonStyle.Success),
-          new ButtonBuilder().setCustomId("admin_security:protection_cancel").setLabel("Cancelar").setStyle(ButtonStyle.Secondary),
-        )], ephemeral: true,
-      }); return;
+      const confirmation=sensitiveConfirmation(interaction.guild.id,interaction.user.id,"protection_confirm");
+      await interaction.reply({...confirmation,content:confirmation.content+"\nRevise bots autorizados e equipe confiável. O Shield poderá remover mensagens, restringir membros, expulsar bots não autorizados e reverter alterações conforme suas regras.",ephemeral:true});return;
     }
-    if (action === "protection_cancel") {
-      await interaction.update({ content: "Configuração não concluída. Monitoramento continua ativo.", components: [] }); return;
-    }
-    if (action === "protection_confirm") {
-      await interaction.deferUpdate();
-      const result = await shield.panelAction(interaction.guild, interaction.user.id, action);
-      await interaction.editReply({ content: result.content, embeds: result.embeds, components: [] });
-      void shield.auditPanelAction(interaction.guild,interaction.user.id,action,result.content??"Resposta em embed").catch(()=>undefined); return;
+    if (action === "protection_cancel" || action === "protection_confirm") {
+      await interaction.reply({content:"Confirmação antiga. Abra novamente o menu de proteção.",ephemeral:true});return;
     }
     if (action === "config") {
       await interaction.update(buildAdminSecurityConfigPanel(interaction.guild, shield.panelState()));
