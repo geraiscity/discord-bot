@@ -43,10 +43,14 @@ import {
   persistSecurityIncident,
   recordAuditEvent,
   persistenceMode,
+  cachedPersistenceMode,
+  persistenceQueueStats,
+  verificationAttemptCounts,
   saveStateToDatabase,
 } from "./persistence.js";
 import {
   buildVerificationPanelEmbed,
+  effectiveMinAccountDays,
   exactEmailVerificationEnabled,
   loadVerificationConfig,
   saveVerificationConfig,
@@ -206,6 +210,13 @@ export class GeraisShield {
   private saveChain: Promise<void> = Promise.resolve();
   private readonly snapshotTimers = new Map<string, NodeJS.Timeout>();
   private lastUrgentAt = 0;
+  private backupFailure = false;
+  private backupInProgress = false;
+  private lastBackupAt: number | null = null;
+  private lastStorageCondition: string | null = null;
+  private operationalTimer: NodeJS.Timeout | null = null;
+  private operationalRunning = false;
+  private lastRejectedWrites = 0;
   private autoRestoreRunning = false;
 
   constructor(private readonly client: Client) {}
@@ -254,6 +265,8 @@ export class GeraisShield {
       safeMode: this.safeMode,
       automationApproved: this.automaticApproved,
       maintenance: securityEnvironment.maintenance,
+      backupFailure: this.backupFailure,
+      lastBackupAt: this.lastBackupAt,
       logChannelId: this.logChannelId || null,
       incidentCount: this.incidents.length,
       allowedBotCount: this.allowedBotIds.size,
@@ -271,7 +284,7 @@ export class GeraisShield {
     guild: Guild,
     userId: string,
     action: string,
-    params: { targetId?: string; channelId?: string; roleId?: string; incidentId?: string } = {},
+    params: { targetId?: string; channelId?: string; roleId?: string; incidentId?: string; minAccountDays?: number } = {},
   ): Promise<{ content?: string; embeds?: EmbedBuilder[] }> {
     const denied = this.panelDenied(userId, guild);
     if (denied) return { content: denied };
@@ -292,7 +305,8 @@ export class GeraisShield {
       const missing = needed.filter(([, bit]) => !perms?.has(bit)).map(([name]) => name);
       const snapshot = await loadGuildSnapshot(guild.id);
       const verification = await loadVerificationConfig();
-      const storage = await persistenceMode();
+      const storage = cachedPersistenceMode();
+      const queue = persistenceQueueStats();
       return {
         embeds: [new EmbedBuilder()
           .setColor(this.enabled ? (this.safeMode ? 0xfee75c : 0x57f287) : 0x747f8d)
@@ -308,7 +322,10 @@ export class GeraisShield {
             { name: "Snapshot", value: snapshot ? `Salvo <t:${Math.floor(snapshot.createdAt / 1000)}:R> • ${snapshot.roles.length} cargos • ${snapshot.channels.length} canais` : "Nenhum snapshot salvo", inline: false },
             { name: "Verificação", value: verification?.enabled ? `Ativa em <#${verification.channelId}> → <@&${verification.roleId}>` : "Não configurada/desativada", inline: false },
             { name: "Persistência", value: storage === "postgresql" ? "PostgreSQL + fallback local" : "Arquivo local", inline: true },
-            { name: "Permissões faltantes", value: missing.length ? missing.join(", ") : "Nenhuma detectada", inline: false },
+            { name: "Permissões faltantes", value: missing.length ? missing.join(", ") + "\nCorrija em Configurações → Cargos → cargo do bot." : "Nenhuma detectada", inline: false },
+            { name: "Canal privado", value: this.privateAlertChannelReady(guild) ? "Acesso confirmado pelo cache" : "Revise canal de logs, @everyone e permissões de envio.", inline: false },
+            { name: "Fila de registros", value: `${queue.pending ?? "Ainda não carregada"} pendentes • ${queue.rejectedWrites} recusas nesta sessão`, inline: false },
+            { name: "Intervenções", value: this.canAutomate() ? "Habilitadas; sujeitas à hierarquia e regras" : "Aguardam confirmação, permissões ou manutenção.", inline: false },
           )
           .setTimestamp()],
       };
@@ -374,6 +391,8 @@ export class GeraisShield {
 
     if (action === "snapshot_create") {
       const snapshot = await createGuildSnapshot(guild);
+      this.lastBackupAt = snapshot.createdAt;
+      this.backupFailure = false;
       await this.alert(guild, "Snapshot atualizado", "O proprietário atualizou manualmente o backup estrutural do servidor.");
       return { content: `✅ Snapshot criado: **${snapshot.roles.length} cargos** e **${snapshot.channels.length} canais**.` };
     }
@@ -448,16 +467,18 @@ export class GeraisShield {
 
     if (action === "verification_status") {
       const current = await loadVerificationConfig();
+      const counts = await verificationAttemptCounts(guild.id);
       return {
         embeds: [new EmbedBuilder()
           .setColor(current?.enabled ? 0x57f287 : 0x747f8d)
           .setTitle("✅ Verificação de membros")
           .addFields(
             { name: "Estado", value: current?.enabled ? "Ativa" : "Desativada/não configurada", inline: true },
-            { name: "Idade mínima", value: `${verificationEnvironment.minAccountDays} dias`, inline: true },
+            { name: "Idade mínima", value: `${effectiveMinAccountDays(current)} dias`, inline: true },
             { name: "E-mail", value: exactEmailVerificationEnabled() ? "OAuth2 exato" : serverUsesNativeVerification(guild) ? "Verificação nativa" : "Sem checagem exata", inline: false },
             { name: "Canal", value: current?.channelId ? `<#${current.channelId}>` : "—", inline: true },
             { name: "Cargo", value: current?.roleId ? `<@&${current.roleId}>` : "—", inline: true },
+            { name: "Tentativas gravadas no PostgreSQL", value: counts ? `Aprovadas: ${counts.approved} • Recusadas: ${counts.denied}` : "Banco indisponível; totais não confirmados", inline: false },
           )],
       };
     }
@@ -473,11 +494,14 @@ export class GeraisShield {
       const channelId = params.channelId?.trim() ?? "";
       const roleId = params.roleId?.trim() ?? "";
       if (!validSnowflake(channelId) || !validSnowflake(roleId)) return { content: "Informe IDs válidos de canal e cargo." };
+      const current = await loadVerificationConfig();
+      const minDays = params.minAccountDays ?? effectiveMinAccountDays(current);
+      if (!Number.isInteger(minDays) || minDays < 1 || minDays > 3650) return { content: "Idade mínima deve ser de 1 a 3650 dias." };
       const channel = await guild.channels.fetch(channelId).catch(() => null);
       const role = await guild.roles.fetch(roleId).catch(() => null);
       if (!channel || channel.type !== ChannelType.GuildText) return { content: "Escolha um canal de texto válido." };
       if (!role) return { content: "Não foi possível consultar o cargo." };
-      if (isDangerousSelfRole(role)) return { content: "Por segurança, o cargo de verificação não pode possuir permissões administrativas/moderação." };
+      if (role.id === guild.id || role.managed || securityEnvironment.allowedTicketRoleIds.includes(role.id) || securityEnvironment.allowedTicketRoleNames.includes(role.name.toLowerCase()) || isDangerousSelfRole(role)) return { content: "Por segurança, o cargo de verificação não pode possuir permissões administrativas/moderação." };
       if (!role.editable) return { content: "Coloque o cargo do bot acima do cargo de verificação na hierarquia." };
       if (!exactEmailVerificationEnabled() && verificationEnvironment.requireNativeDiscordVerification && !serverUsesNativeVerification(guild)) {
         return { content: "Ative pelo menos o nível Baixo de verificação nativa do Discord ou configure o OAuth2 antes de publicar." };
@@ -487,8 +511,9 @@ export class GeraisShield {
       if (!permissions?.has(PermissionFlagsBits.ViewChannel) || !permissions.has(PermissionFlagsBits.SendMessages) || !permissions.has(PermissionFlagsBits.EmbedLinks)) {
         return { content: "O bot precisa de Ver Canal, Enviar Mensagens e Incorporar Links nesse canal." };
       }
-      await channel.send({ embeds: [buildVerificationPanelEmbed(role)], components: [verificationButtonRow()] });
-      await saveVerificationConfig({ enabled: true, guildId: guild.id, channelId: channel.id, roleId: role.id, updatedAt: Date.now() });
+      const posted = await channel.send({ embeds: [buildVerificationPanelEmbed(role, minDays)], components: [verificationButtonRow()], allowedMentions: { parse: [] } });
+      try { await saveVerificationConfig({ enabled: true, guildId: guild.id, channelId: channel.id, roleId: role.id, minAccountDays: minDays, updatedAt: Date.now() }); }
+      catch (error) { await posted.delete().catch(() => undefined); throw error; }
       return { content: `✅ Painel de verificação publicado em <#${channel.id}> com o cargo <@&${role.id}>.` };
     }
 
@@ -544,6 +569,7 @@ export class GeraisShield {
         if ("topic" in channel && typeof channel.topic === "string" && channel.topic.startsWith("ticket:")) this.observedPrivateChannels.add(channel.id);
       }
       if (securityEnvironment.autoSnapshots) this.startSnapshotLoop(guild);
+      this.startOperationalMonitor(guild);
     }
     if (this.lockdown) {
       const guild = this.client.guilds.cache.get(this.lockdown.guildId);
@@ -684,25 +710,67 @@ export class GeraisShield {
       }
     }
     // Sem fallback por DM: o incidente permanece registrado e a falha é sinalizada no console.
-    console.warn(`[Shield] ${guild.id} ${title}: alerta privado não entregue.`);
+    if (!this.isCooling(`alert-delivery:${guild.id}`, 60_000)) console.warn(`[Shield] ${guild.id}: alerta privado não entregue.`);
     return false;
+  }
+
+  async auditPanelAction(guild: Guild, userId: string, action: string, outcome: string, targetId?: string): Promise<void> {
+    if (!this.isOwner(userId) || !this.isTargetGuild(guild.id)) return;
+    await this.auditLog(guild, "Ação no painel administrativo", `Responsável: ${await this.actorLabel(userId)}\nAção: ${action}\nAlvo: ${targetId ?? "Não informado"}\nResposta: ${outcome.slice(0,500)}`, { category:"SECURITY" });
+  }
+
+  private startOperationalMonitor(guild: Guild): void {
+    if (this.operationalTimer) return;
+    const check = async () => {
+      if (this.operationalRunning || !this.isActive(guild.id)) return;
+      this.operationalRunning = true;
+      try {
+        const queue = persistenceQueueStats();
+        const condition = !process.env.DATABASE_URL?.trim() ? "local" : queue.databaseHealthy ? "online" : "offline";
+        if (condition !== this.lastStorageCondition) {
+          const previous = this.lastStorageCondition;
+          this.lastStorageCondition = condition;
+          if (condition === "offline") await this.alert(guild,"Banco indisponível","Registros usam fila local limitada. Revise a conexão do PostgreSQL.");
+          else if (condition === "online" && previous === "offline") await this.alert(guild,"Banco reconectado","A conexão voltou; confira os registros pendentes.");
+        }
+        if (queue.rejectedWrites > this.lastRejectedWrites) {
+          const delta=queue.rejectedWrites-this.lastRejectedWrites;
+          this.lastRejectedWrites=queue.rejectedWrites;
+          await this.alert(guild,"Falha de armazenamento",`${delta} novas gravações recusadas. Confira espaço e permissões do volume local.`,true);
+        }
+      } finally { this.operationalRunning=false; }
+    };
+    this.operationalTimer=setInterval(()=>{void check().catch(()=>console.warn("[Shield] Diagnóstico operacional indisponível."));},60_000);
+    this.operationalTimer.unref();
   }
 
   private startSnapshotLoop(guild: Guild): void {
     if (this.snapshotTimers.has(guild.id)) return;
     const interval = securityEnvironment.snapshotIntervalMinutes * 60_000;
     const takeSafeSnapshot = async () => {
-      if (!this.isActive(guild.id)) return;
-      if (this.autoRestoreRunning || this.lockdown || Date.now() - this.lastUrgentAt < 10 * 60_000) return;
-      const existing = await loadGuildSnapshot(guild.id);
-      if (!existing || Date.now() - existing.createdAt >= interval) {
-        await createGuildSnapshot(guild).catch((error) => console.error("Shield/snapshot automático:", error));
-      }
+      if (!this.isActive(guild.id) || this.backupInProgress || this.autoRestoreRunning || this.lockdown || Date.now()-this.lastUrgentAt<10*60_000) return;
+      this.backupInProgress=true;
+      try {
+        const existing=await loadGuildSnapshot(guild.id);
+        this.lastBackupAt=existing?.createdAt??null;
+        if (!existing || Date.now()-existing.createdAt>=interval) {
+          const snapshot=await createGuildSnapshot(guild);
+          this.lastBackupAt=snapshot.createdAt;
+          if(this.backupFailure) await this.alert(guild,"Backup recuperado","Novo backup estrutural salvo.");
+          this.backupFailure=false;
+        }
+      } catch {
+        if(!this.backupFailure) {
+          this.backupFailure=true;
+          await this.alert(guild,"Falha no backup automático","Revise permissões e armazenamento. O backup anterior foi preservado quando disponível.",true);
+        }
+      } finally {this.backupInProgress=false;}
     };
-    setTimeout(() => { void takeSafeSnapshot(); }, 15_000).unref();
-    const timer = setInterval(() => { void takeSafeSnapshot(); }, interval);
+    const run=()=>{void takeSafeSnapshot().catch(()=>console.warn("[Shield] Falha no diagnóstico de backup."));};
+    setTimeout(run,15_000).unref();
+    const timer=setInterval(run,Math.min(interval,5*60_000));
     timer.unref();
-    this.snapshotTimers.set(guild.id, timer);
+    this.snapshotTimers.set(guild.id,timer);
   }
 
   async handleCommand(interaction: ChatInputCommandInteraction): Promise<void> {
