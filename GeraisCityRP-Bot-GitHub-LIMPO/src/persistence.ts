@@ -1,4 +1,5 @@
-import pg, { type Pool as PgPool } from "pg";
+import pg, { type Pool as PgPool, type QueryResult, type QueryResultRow } from "pg";
+import { WorkLimit } from "./resource-limits.js";
 import { resolve } from "node:path";
 import { PersistenceOutbox, type OutboxKind, type OutboxEntry } from "./persistence-outbox.js";
 
@@ -18,6 +19,15 @@ let rejectedWrites = 0;
 let lastWriteWarning = 0;
 let databaseHealthy = false;
 let nextRecoveryAt = 0;
+const directQueries = new WorkLimit(4);
+export function databaseConnectionStats() {
+  return { total: pool?.totalCount ?? 0, idle: pool?.idleCount ?? 0, waiting: pool?.waitingCount ?? 0, direct: directQueries.stats() };
+}
+async function directQuery<T extends QueryResultRow = QueryResultRow>(db: PgPool, sql: string, args: unknown[]): Promise<QueryResult<T>> {
+  const release = directQueries.acquire();
+  if (!release) throw new Error("PostgreSQL ocupado; tentativa direta recusada.");
+  try { return await db.query<T>(sql, args); } finally { release(); }
+}
 
 function databaseUrl(): string {
   return process.env.DATABASE_URL?.trim() ?? "";
@@ -263,7 +273,7 @@ export async function loadStateFromDatabase<T>(key: string): Promise<T | null> {
   const db = await getPool();
   if (!db) return null;
   try {
-    const result = await db.query<{ value: T }>(
+    const result = await directQuery<{ value: T }>(db, 
       "select value from gerais_bot_state where key = $1 limit 1",
       [key],
     );
@@ -278,7 +288,7 @@ export async function saveStateToDatabase(key: string, value: unknown): Promise<
   const db = await getPool();
   if (!db) return false;
   try {
-    await db.query(
+    await directQuery(db, 
       `insert into gerais_bot_state (key, value, updated_at)
        values ($1, $2::jsonb, now())
        on conflict (key) do update set value = excluded.value, updated_at = now()`,
@@ -308,14 +318,14 @@ export async function loadRecentSecurityIncidents(guildId: string, limit = 200):
   const db = await getPool();
   if (!db) return [];
   try {
-    const result = await db.query<{
+    const result = await directQuery<{
       id: string;
       guild_id: string;
       created_at: string;
       title: string;
       details: string;
       urgent: boolean;
-    }>(
+    }>(db, 
       `select id, guild_id, created_at, title, details, urgent
        from gerais_security_incidents
        where guild_id = $1
@@ -398,13 +408,13 @@ export async function saveSnapshotToDatabase(guildId: string, createdAt: number,
   const db = await getPool();
   if (!db) return;
   try {
-    await db.query(
+    await directQuery(db, 
       `insert into gerais_snapshots (guild_id, created_at, snapshot)
        values ($1, $2, $3::jsonb)
        on conflict (guild_id, created_at) do update set snapshot = excluded.snapshot`,
       [guildId, createdAt, JSON.stringify(snapshot)],
     );
-    await db.query(
+    await directQuery(db, 
       `delete from gerais_snapshots
        where guild_id = $1 and created_at not in (
          select created_at from gerais_snapshots where guild_id = $1 order by created_at desc limit 10
@@ -420,7 +430,7 @@ export async function loadLatestSnapshotFromDatabase<T>(guildId: string): Promis
   const db = await getPool();
   if (!db) return null;
   try {
-    const result = await db.query<{ snapshot: T }>(
+    const result = await directQuery<{ snapshot: T }>(db, 
       `select snapshot from gerais_snapshots where guild_id = $1 order by created_at desc limit 1`,
       [guildId],
     );
@@ -449,7 +459,7 @@ export async function verificationAttemptCounts(guildId: string): Promise<{appro
   const db = await getPool();
   if (!db) return null;
   try {
-    const result = await db.query<{approved:string;denied:string}>(
+    const result = await directQuery<{approved:string;denied:string}>(db,
       "select count(*) filter (where approved) as approved, count(*) filter (where not approved) as denied from gerais_verification_events where guild_id=$1", [guildId]);
     return { approved:Number(result.rows[0].approved), denied:Number(result.rows[0].denied) };
   } catch { return null; }
