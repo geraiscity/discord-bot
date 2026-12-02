@@ -8,7 +8,7 @@ export type SecuritySection = typeof SECURITY_SECTIONS[number];
 const adminLabels: Record<AdminSection,string> = {home:"Início",security:"Segurança",tickets:"Tickets",logs:"Logs",roblox:"Roblox",performance:"Desempenho"};
 export const securityLabels: Record<SecuritySection,string> = {protection:"Proteção",incidents:"Incidentes e logs",backup:"Backup e recuperação",authorizations:"Autorizações",verification:"Verificação de membros"};
 const actionLabels: Record<string,string> = {
-  status:"Diagnóstico completo",protection_setup:"Concluir configuração da proteção",release:"Liberar bloqueio de raid",
+  status:"Diagnóstico completo",deployment_check:"Validar canais e permissões",protection_setup:"Concluir configuração da proteção",release:"Liberar bloqueio de raid",
   incidents:"Incidentes recentes",incident_detail:"Consultar incidente",log_channel:"Configurar canal de logs",test:"Testar alerta",
   snapshot_create:"Criar backup",snapshot_preview:"Consultar backup",snapshot_restore:"Restaurar backup",
   bot_add:"Permitir bot",bot_remove:"Remover bot permitido",bot_list:"Listar bots permitidos",bot_add_id:"Autorizar bot externo por ID",bot_remove_id:"Remover bot externo por ID",
@@ -16,7 +16,7 @@ const actionLabels: Record<string,string> = {
   verification_publish:"Configurar verificação",verification_status:"Status da verificação",verification_disable:"Desativar verificação",
 };
 export const SECURITY_ACTIONS: Record<SecuritySection,readonly string[]> = {
-  protection:["status","protection_setup","release"],
+  protection:["status","deployment_check","protection_setup","release"],
   incidents:["incidents","incident_detail","log_channel","test"],
   backup:["snapshot_create","snapshot_preview","snapshot_restore"],
   authorizations:["bot_list","bot_add","bot_remove","bot_add_id","bot_remove_id","team_list","team_add","team_remove"],
