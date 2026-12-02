@@ -17,6 +17,7 @@ import {
 } from "discord.js";
 import { randomUUID } from "node:crypto";
 import { WorkLimit, readBoundedBody } from "./resource-limits.js";
+import { configuredCitizenIds, privateLogVisibility } from "./log-privacy.js";
 import { initialAutomationApproval, automaticInterventionsAllowed } from "./security-policy.js";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
@@ -52,6 +53,7 @@ import {
 import {
   buildVerificationPanelEmbed,
   effectiveMinAccountDays,
+  cachedVerificationRoleId,
   exactEmailVerificationEnabled,
   loadVerificationConfig,
   saveVerificationConfig,
@@ -210,6 +212,7 @@ export class GeraisShield {
   private saveTimer: NodeJS.Timeout | null = null;
   private saveRunning: Promise<void> | null = null;
   private saveDirty = false;
+  private lastStateSaveOk = false;
   private recoveryTimer: NodeJS.Timeout | null = null;
   private readonly auditDelivery = new WorkLimit(12);
   private readonly alertDelivery = new WorkLimit(8);
@@ -250,17 +253,21 @@ export class GeraisShield {
     ] as const;
     return required.filter(([,flag]) => !guild.members.me?.permissions.has(flag)).map(([label]) => label);
   }
+  citizenRoleIds(guildId: string): string[] {
+    const role = cachedVerificationRoleId(guildId);
+    return [...new Set([...configuredCitizenIds(), ...(role ? [role] : [])])];
+  }
   private privateAlertChannelReady(guild: Guild): boolean {
     const channel = guild.channels.cache.get(this.logChannelId);
     const me = guild.members.me;
     return channel?.type === ChannelType.GuildText && !!me &&
-      channel.permissionsFor(guild.roles.everyone)?.has(PermissionFlagsBits.ViewChannel) === false &&
+      privateLogVisibility(channel, guild, this.citizenRoleIds(guild.id)) &&
       channel.permissionsFor(me)?.has([PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.EmbedLinks]) === true;
   }
   private canAutomate(): boolean {
     const guild = securityEnvironment.guildId ? this.client.guilds.cache.get(securityEnvironment.guildId) :
       this.client.guilds.cache.size === 1 ? this.client.guilds.cache.first() : undefined;
-    return automaticInterventionsAllowed(this.automaticApproved, securityEnvironment.maintenance,
+    return automaticInterventionsAllowed(this.automaticApproved && !this.activatingProtection, securityEnvironment.maintenance,
       this.enabled && !!guild && this.missingProtectionPermissions(guild).length === 0 && this.privateAlertChannelReady(guild));
   }
 
@@ -352,6 +359,8 @@ export class GeraisShield {
       this.activatingProtection = true;
       try {
         await guild.members.fetchMe({ force: true });
+        await guild.roles.fetch();
+        await loadVerificationConfig();
         const missing = this.missingProtectionPermissions(guild);
         if (missing.length) return { content: "Permissões faltantes: " + missing.join(", ") };
         if (!this.logChannelId) return { content: "Configure primeiro um canal privado de segurança." };
@@ -362,6 +371,11 @@ export class GeraisShield {
         this.automaticApproved = true;
         this.queueSave();
         await this.flushState();
+        if (!this.lastStateSaveOk) {
+          this.automaticApproved = false;
+          this.queueSave();
+          return { content: "Não foi possível gravar a autorização localmente. Monitoramento continua ativo; intervenções aguardam armazenamento." };
+        }
         return { content: "✅ Configuração concluída. O Shield seguirá monitorando e aplicando intervenções conforme as regras e permissões disponíveis." };
       } finally { this.activatingProtection = false; }
     }
@@ -467,14 +481,14 @@ export class GeraisShield {
     if (action === "log_channel") {
       const channelId = params.channelId?.trim() ?? "";
       if (!validSnowflake(channelId)) return { content: "Informe um ID de canal válido." };
-      const channel = await guild.channels.fetch(channelId).catch(() => null);
-      if (!channel || channel.type !== ChannelType.GuildText || channel.permissionsFor(guild.roles.everyone)?.has(PermissionFlagsBits.ViewChannel) !== false) {
-        return { content: "Escolha um canal de texto privado, invisível para @everyone." };
+      const channel = await guild.channels.fetch(channelId, { force: true }).catch(() => null);
+      if (!channel || channel.type !== ChannelType.GuildText || !privateLogVisibility(channel, guild, this.citizenRoleIds(guild.id))) {
+        return { content: "Escolha um canal privado, invisível para @everyone e cargos Cidadão conhecidos." };
       }
       this.logChannelId = channel.id;
       this.queueSave();
-      await this.alert(guild, "Canal de segurança configurado", "Este canal receberá os incidentes privados do Shield.");
-      return { content: `✅ Canal de segurança configurado: <#${channel.id}>.` };
+      const delivered = await this.alert(guild, "Canal de segurança configurado", "Este canal receberá os incidentes privados do Shield.");
+      return { content: delivered ? `✅ Canal de segurança configurado: <#${channel.id}>.` : "Canal selecionado, mas alerta não entregue. Confira permissões." };
     }
 
     if (action === "verification_status") {
@@ -572,6 +586,7 @@ export class GeraisShield {
     if (!securityEnvironment.ownerId || !validSnowflake(securityEnvironment.ownerId)) {
       console.error("SHIELD: configure SECURITY_OWNER_ID para autorizar a proteção.");
     }
+    await loadVerificationConfig();
     this.initialized = true;
     if (!this.logChannelId) console.warn("Shield: sem canal de logs; alertas ficarão registrados sem envio por DM.");
 
@@ -634,8 +649,10 @@ export class GeraisShield {
       };
       await writeFile(tempfile, JSON.stringify(state, null, 2), { mode: 0o600 });
       await rename(tempfile, STATE_FILE);
+      this.lastStateSaveOk = true;
       await saveStateToDatabase(databaseStateKey(), state);
     } catch (error) {
+      this.lastStateSaveOk = false;
       console.error("Shield: não foi possível persistir o estado.", error);
     }
   }
@@ -674,7 +691,7 @@ export class GeraisShield {
     const channel = await guild.channels.fetch(id).catch(() => null);
     const me = guild.members.me;
     if (channel?.type !== ChannelType.GuildText ||
-        channel.permissionsFor(guild.roles.everyone)?.has(PermissionFlagsBits.ViewChannel) !== false ||
+        !privateLogVisibility(channel, guild, this.citizenRoleIds(guild.id)) ||
         !me || !channel.permissionsFor(me)?.has([PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.EmbedLinks])) {
       if (!this.isCooling(`audit-log-failure:${guild.id}:${id}`, 60_000)) console.warn("[AUDITORIA] Canal privado de logs indisponível:", guild.id);
       return;
@@ -736,11 +753,11 @@ export class GeraisShield {
     if (this.logChannelId) {
       const channel = await guild.channels.fetch(this.logChannelId).catch(() => null);
       if (channel?.type === ChannelType.GuildText) {
-        if (channel.permissionsFor(guild.roles.everyone)?.has(PermissionFlagsBits.ViewChannel) === false) {
+        if (privateLogVisibility(channel, guild, this.citizenRoleIds(guild.id))) {
           const ok = await channel.send({ embeds: [embed], allowedMentions: { parse: [] } }).then(() => true).catch(() => false);
           if (ok) return true;
         } else if (!this.isCooling(`public_logs:${guild.id}`, 3600_000)) {
-          console.error("Shield: canal de logs está público. Recusando publicar nele.");
+          console.error("Shield: privacidade de logs não confirmada. Recusando publicar nele.");
         }
       }
     }
