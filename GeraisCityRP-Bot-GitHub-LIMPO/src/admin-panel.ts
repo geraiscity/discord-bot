@@ -8,7 +8,8 @@ import { getRecentRobloxEvents, getRobloxBridgeStats, robloxBridgeConfigured } f
 import { parseTicketTopic } from "./ticket-meta.js";
 
 import { adminNavigation, securityNavigation, securityLabels, type AdminSection, type SecuritySection } from "./admin-menu.js";
-import { cachedPersistenceMode, persistenceQueueStats } from "./persistence.js";
+import { runtimeSample } from "./runtime-monitor.js";
+import { cachedPersistenceMode, persistenceQueueStats, databaseConnectionStats } from "./persistence.js";
 export type { AdminSection } from "./admin-menu.js";
 
 export type SecurityPanelState = {
@@ -71,7 +72,29 @@ export async function buildAdminPanel(
   guild: Guild,
   section: AdminSection = "home",
   securityState?: SecurityPanelState,
+  resources?: Record<string, {active:number;limit:number;refused:number}>,
 ) {
+  if (section === "performance") {
+    const sample = runtimeSample(), db = databaseConnectionStats(), queue = persistenceQueueStats();
+    const percent = (value: number | null) => value === null ? "Aguardando amostra" : value.toFixed(1) + "%";
+    const workload = Object.entries(resources ?? {}).map(([name,value]) => `${name}: ${value.active}/${value.limit} • ${value.refused} recusas`).join("\n");
+    const embed = new EmbedBuilder().setColor(0x2b2d31).setTitle("Desempenho do bot")
+      .setDescription("Métricas do processo Node.js, não do servidor inteiro. Amostragem a cada 15 segundos.")
+      .addFields(
+        {name:"RAM (RSS)",value:sample ? `${sample.rssMiB} MiB` : "Aguardando amostra",inline:true},
+        {name:"Heap JavaScript",value:sample ? `${sample.heapUsedMiB} / ${sample.heapTotalMiB} MiB` : "—",inline:true},
+        {name:"Memória externa",value:sample ? `${sample.externalMiB} MiB` : "—",inline:true},
+        {name:"CPU do processo",value:percent(sample?.cpuPercent??null),inline:true},
+        {name:"Event loop ocupado",value:percent(sample?.eventLoopPercent??null),inline:true},
+        {name:"Latência Discord",value:client.isReady() && client.ws.ping>=0 ? `${client.ws.ping} ms` : "Indisponível",inline:true},
+        {name:"Uptime",value:sample ? `${Math.floor(sample.uptimeSeconds/3600)}h ${Math.floor(sample.uptimeSeconds%3600/60)}min` : "—",inline:true},
+        {name:"PostgreSQL",value:`${db.total}/5 conexões • ${db.idle} ociosas • ${db.waiting} esperando\nDiretas: ${db.direct.active}/${db.direct.limit} • ${db.direct.refused} recusas`,inline:false},
+        {name:"Fila persistente",value:`${queue.pending??"Não carregada"} pendentes • ${queue.rejectedWrites} recusas`,inline:false},
+        {name:"Operações simultâneas",value:workload.slice(0,1024)||"Indisponível",inline:false})
+      .setFooter({text:"Recusas acumuladas desde a inicialização • CPU pode superar 100% em múltiplos núcleos"});
+    if(sample) embed.setTimestamp(sample.sampledAt);
+    return {embeds:[embed],components:adminNavigation(section)};
+  }
   const bridge = getRobloxBridgeStats();
   const tickets = ticketCounts(guild);
   const queue = persistenceQueueStats();

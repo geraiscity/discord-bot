@@ -60,7 +60,8 @@ const stats: BridgeStats = {
   lastServerJobId: null,
 };
 
-const recentEvents: RobloxBridgeEvent[] = [];
+type RecentEvent = Omit<RobloxBridgeEvent, "data">;
+const recentEvents: RecentEvent[] = [];
 const dedupe = new Map<string, { at: number; id: string }>();
 const pendingIds = new Set<string>();
 const MAX_DEDUPE = 50_000;
@@ -191,7 +192,8 @@ function allowRate(serverKey: string): boolean {
 }
 
 function remember(event: RobloxBridgeEvent): void {
-  recentEvents.unshift(event);
+  const { data: _payload, ...summary } = event;
+  recentEvents.unshift(summary);
   if (recentEvents.length > 250) recentEvents.length = 250;
   stats.received += 1;
   stats.lastEventAt = event.receivedAt;
@@ -396,7 +398,7 @@ export function getRobloxBridgeStats(): Readonly<BridgeStats> {
   return { ...stats };
 }
 
-export function getRecentRobloxEvents(limit = 10): RobloxBridgeEvent[] {
+export function getRecentRobloxEvents(limit = 10): RecentEvent[] {
   return recentEvents.slice(0, Math.max(1, Math.min(50, limit)));
 }
 

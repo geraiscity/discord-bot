@@ -1,3 +1,4 @@
+import { WorkLimit } from "./resource-limits.js";
 import {
   ActionRowBuilder,
   ButtonBuilder,
@@ -59,6 +60,7 @@ export interface VerificationConfig {
 }
 
 let cachedConfig: VerificationConfig | null | undefined;
+let configLoad: Promise<VerificationConfig | null> | null = null;
 
 function validVerificationConfig(parsed: VerificationConfig | null): parsed is VerificationConfig {
   return Boolean(
@@ -73,12 +75,20 @@ function validVerificationConfig(parsed: VerificationConfig | null): parsed is V
 
 export async function loadVerificationConfig(): Promise<VerificationConfig | null> {
   if (cachedConfig !== undefined) return cachedConfig;
+  if (configLoad) return configLoad;
+  configLoad = loadUncachedVerificationConfig().finally(() => { configLoad = null; });
+  return configLoad;
+}
+
+async function loadUncachedVerificationConfig(): Promise<VerificationConfig | null> {
   const databaseConfig = await loadStateFromDatabase<VerificationConfig>(DATABASE_STATE_KEY);
   let local: VerificationConfig | null = null;
   try {
     const parsed = JSON.parse(await readFile(STATE_FILE, "utf8")) as VerificationConfig;
     if (validVerificationConfig(parsed)) local = parsed;
   } catch { /* Arquivo ausente ou inválido. */ }
+  // Não sobrescreve uma atualização que terminou enquanto a leitura estava em andamento.
+  if (cachedConfig !== undefined) return cachedConfig;
   cachedConfig = validVerificationConfig(databaseConfig) ? databaseConfig : null;
   if (local && (!cachedConfig || local.updatedAt >= cachedConfig.updatedAt)) cachedConfig = local;
   return cachedConfig;
@@ -186,7 +196,18 @@ export function exactEmailVerificationEnabled(): boolean {
   return oauthVerificationConfigured();
 }
 
+const verificationWork = new WorkLimit(8);
+export function verificationResourceStats() { return verificationWork.stats(); }
 export async function handleVerificationButton(interaction: ButtonInteraction): Promise<void> {
+  const release = verificationWork.acquire();
+  if (!release) {
+    await interaction.reply({content:"Muitas verificações simultâneas. Tente novamente em instantes.",ephemeral:true});
+    return;
+  }
+  try { await handleVerificationButtonBounded(interaction); } finally { release(); }
+}
+
+async function handleVerificationButtonBounded(interaction: ButtonInteraction): Promise<void> {
   if (!interaction.guild) {
     await interaction.reply({ content: "Este botão só funciona dentro do servidor.", ephemeral: true });
     return;

@@ -6,6 +6,7 @@ import {
   ButtonStyle,
   ChannelType,
   Client,
+  Options,
   ContainerBuilder,
   EmbedBuilder,
   FileUploadBuilder,
@@ -37,6 +38,8 @@ import {
   type MessageCreateOptions,
 } from "discord.js";
 import express from "express";
+import { WorkLimit, readBoundedBody } from "./resource-limits.js";
+import { startRuntimeMonitor, stopRuntimeMonitor } from "./runtime-monitor.js";
 import { buildMediaPromo } from "./media-promo.js";
 import { GeraisShield, isDangerousSelfRole, securityEnvironment } from "./security.js";
 import { getMediaPromoInfo, type MediaPromoKind } from "./media-promo-utils.js";
@@ -56,7 +59,7 @@ import {
   isAcceptedAnnouncementMedia,
   isAcceptedImage,
 } from "./announcement-utils.js";
-import { completeOAuthVerification, handleVerificationButton, loadVerificationConfig, effectiveMinAccountDays } from "./verification.js";
+import { completeOAuthVerification, handleVerificationButton, loadVerificationConfig, effectiveMinAccountDays, verificationResourceStats } from "./verification.js";
 import { buildVerificationSelectModal, VERIFICATION_SELECT_MODAL_ID, VERIFICATION_SETTINGS_MODAL_ID, parseAccountAgeDays } from "./verification-select.js";
 import { AdminConfirmations } from "./admin-confirmation.js";
 import { buildAdminSelect, isNativeAdminAction } from "./admin-select.js";
@@ -126,6 +129,8 @@ for (const issue of configIssues) {
 if (configIssues.some(issue => issue.level === "error")) throw new Error("Configuração inválida; inicialização interrompida para proteger o servidor.");
 
 const client = new Client({
+  // A aplicação consulta mensagens diretamente; não precisa reter históricos no cache.
+  makeCache: Options.cacheWithLimits({ ...Options.DefaultMakeCacheSettings, MessageManager: 0 }),
   intents: [
     GatewayIntentBits.Guilds,
     GatewayIntentBits.GuildExpressions,
@@ -144,6 +149,8 @@ const shield = new GeraisShield(client);
 
 // Evita criar dois canais quando a mesma pessoa aperta o botão várias vezes.
 const openingTickets = new Set<string>();
+const MAX_TICKET_OPENINGS = 8;
+const MAX_TICKET_MUTATIONS = 12;
 
 
 type PendingAnnouncement = {
@@ -165,30 +172,10 @@ const announcementCleanup = setInterval(() => {
 }, 60_000);
 announcementCleanup.unref();
 
-async function readBoundedAttachment(response: Response, maxBytes: number): Promise<Buffer> {
-  const declared = Number(response.headers.get("content-length"));
-  if (maxBytes < 1 || declared > maxBytes) {
-    await response.body?.cancel().catch(() => undefined);
-    throw new Error("O arquivo ultrapassa o limite permitido.");
-  }
-  if (!response.body) throw new Error("Não foi possível ler o arquivo.");
-  const reader = response.body.getReader();
-  const chunks: Buffer[] = [];
-  let total = 0;
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      total += value.byteLength;
-      if (total > maxBytes) throw new Error("O arquivo ultrapassa o limite permitido.");
-      chunks.push(Buffer.from(value));
-    }
-    return Buffer.concat(chunks, total);
-  } catch (error) {
-    await reader.cancel().catch(() => undefined);
-    throw error;
-  } finally { reader.releaseLock(); }
-}
+const mediaWork = new WorkLimit(1);
+const archiveWork = new WorkLimit(2);
+function panelResourceStats() { return { "Mídia":mediaWork.stats(), "Históricos":archiveWork.stats(), "Verificação":verificationResourceStats(), ...shield.resourceStats() }; }
+const readBoundedAttachment = readBoundedBody;
 
 function announcementKey(guildId: string, userId: string): string {
   return `${guildId}:${userId}`;
@@ -508,35 +495,36 @@ async function updateTicketTopic(channel: TextChannel, meta: TicketMeta): Promis
 }
 
 async function buildTicketTranscript(channel: TextChannel, maxMessages = 5_000): Promise<{ transcript: Buffer; latestId: string | null }> {
-  const messages: Message[] = [];
+  const maxBytes = 7 * 1024 * 1024;
+  const header = Buffer.from(["Transcript de Ticket", `Canal: #${channel.name} (${channel.id})`,
+    `Servidor: ${channel.guild.name} (${channel.guild.id})`, `Gerado em: ${new Date().toISOString()}`, "=".repeat(72), ""].join("\n"));
+  const chunks: Buffer[] = [];
+  let bytes = header.byteLength, count = 0;
   let before: string | undefined;
-  while (messages.length < maxMessages) {
-    const page = await channel.messages.fetch({ limit: Math.min(100, maxMessages - messages.length), before, cache: false });
+  let latestId: string | null = null;
+  while (count < maxMessages) {
+    const limit = Math.min(100, maxMessages - count);
+    const page = await channel.messages.fetch({ limit, before, cache: false });
     if (!page.size) break;
-    messages.push(...page.values());
-    before = page.last()?.id;
-    if (page.size < 100) break;
+    latestId ??= page.first()?.id ?? null;
+    // Cada página vem da mais nova à mais antiga; apenas texto serializado permanece.
+    for (const message of page.values()) {
+      const content = message.content || "[sem texto]";
+      const attachments = [...message.attachments.values()].map(item => item.url);
+      const line = Buffer.from(`[${new Date(message.createdTimestamp).toISOString()}] ${message.author.tag} (${message.author.id}): ${content}` +
+        (attachments.length ? "\n  Anexos: " + attachments.join(" | ") : "") + "\n");
+      if (bytes + line.byteLength > maxBytes) throw new Error("Histórico excede 7 MiB; preserve o ticket para exportação manual.");
+      chunks.push(line); bytes += line.byteLength; count++;
+    }
+    const next = page.last()?.id;
+    if (!next || next === before) throw new Error("Paginação do histórico incompleta.");
+    before = next;
+    if (page.size < limit) break;
   }
-  if (messages.length >= maxMessages && before) {
-    const older = await channel.messages.fetch({ limit: 1, before, cache: false });
-    if (older.size) throw new Error("O ticket excede o limite de exportação automática. Preserve o canal e solicite uma exportação manual.");
-  }
-  const latestId = messages[0]?.id ?? null;
-  messages.sort((a, b) => a.createdTimestamp - b.createdTimestamp);
-  const lines = [
-    `Transcript de Ticket`,
-    `Canal: #${channel.name} (${channel.id})`,
-    `Servidor: ${channel.guild.name} (${channel.guild.id})`,
-    `Gerado em: ${new Date().toISOString()}`,
-    "=".repeat(72),
-  ];
-  for (const message of messages) {
-    const content = message.content || "[sem texto]";
-    const attachments = [...message.attachments.values()].map((item) => item.url);
-    lines.push(`[${new Date(message.createdTimestamp).toISOString()}] ${message.author.tag} (${message.author.id}): ${content}`);
-    if (attachments.length) lines.push(`  Anexos: ${attachments.join(" | ")}`);
-  }
-  return { transcript: Buffer.from(lines.join("\n"), "utf8"), latestId };
+  if (count >= maxMessages && before && (await channel.messages.fetch({ limit: 1, before, cache: false })).size)
+    throw new Error("O ticket excede o limite de exportação automática. Preserve o canal e solicite uma exportação manual.");
+  chunks.reverse();
+  return { transcript: Buffer.concat([header, ...chunks], bytes), latestId };
 }
 
 async function privateGeneralLogChannel(guild: NonNullable<Interaction["guild"]>, specificId?: string): Promise<TextChannel | null> {
@@ -600,7 +588,7 @@ async function sendGeneralLog(guild: NonNullable<Interaction["guild"]>, options:
   });
 }
 async function logUserLabel(id: string): Promise<string> {
-  const user = client.users.cache.get(id) ?? await client.users.fetch(id).catch(() => null);
+  const user = client.users.cache.get(id) ?? await client.users.fetch(id, { cache: false }).catch(() => null);
   return `${user?.tag ?? "Nome indisponível"} (\`${id}\`)`;
 }
 
@@ -617,6 +605,7 @@ async function sendPartnershipLog(
 const ticketMutations = new Set<string>();
 async function withTicketMutation<T>(channelId: string, action: () => Promise<T>): Promise<T> {
   if (ticketMutations.has(channelId)) throw new Error("Outra operação neste ticket está em andamento. Tente novamente.");
+  if (ticketMutations.size >= MAX_TICKET_MUTATIONS) throw new Error("Muitas operações de ticket simultâneas. Tente novamente.");
   ticketMutations.add(channelId);
   try { return await action(); }
   finally { ticketMutations.delete(channelId); }
@@ -693,6 +682,12 @@ async function closeTicket(channel: TextChannel, actorId: string): Promise<void>
 }
 
 async function archiveAndCloseTicket(channel: TextChannel, actorId: string): Promise<void> {
+  const release = archiveWork.acquire();
+  if (!release) throw new Error("Há dois históricos sendo exportados. Tente novamente; seu ticket permanece aberto.");
+  try { await archiveAndCloseTicketBounded(channel, actorId); } finally { release(); }
+}
+
+async function archiveAndCloseTicketBounded(channel: TextChannel, actorId: string): Promise<void> {
   const meta = ticketMetaFromChannel(channel);
   if (!meta) throw new Error("Este canal não é um ticket reconhecido.");
   const ticketType = meta.type;
@@ -735,7 +730,7 @@ async function archiveAndCloseTicket(channel: TextChannel, actorId: string): Pro
   await channel.delete(`Ticket Final encerrado por ${actorId}`);
   void recordTicketEvent({ guildId: channel.guild.id, channelId: channel.id, ownerId: meta.ownerId, actorId, action: "closed" });
   void sendGeneralLog(channel.guild, { embeds: [new EmbedBuilder().setColor(0x57f287).setTitle("Ticket encerrado e histórico salvo").setDescription(`Canal: ${channel.name} (\`${channel.id}\`)\nTitular: ${ownerLabel}\nResponsável: ${actorLabel}\nAtendente: ${attendantLabel}`).setTimestamp()] });
-  const ticketOwner = await client.users.fetch(meta.ownerId).catch(() => null);
+  const ticketOwner = await client.users.fetch(meta.ownerId, { cache: false }).catch(() => null);
   if (ticketOwner) {
     await ticketOwner.send({
       embeds: [new EmbedBuilder()
@@ -1150,7 +1145,6 @@ async function handleInteraction(interaction: Interaction) {
         for (const image of panelAttachments) {
           console.log(`[TICKET-DEBUG] Baixando anexo ${image.name} (${image.size} bytes).`);
           const response = await fetch(image.url, { signal: AbortSignal.timeout(12_000) });
-          if (!response.ok) throw new Error(`Não foi possível obter ${image.name}.`);
           const bytes = await readBoundedAttachment(response, MAX_ANNOUNCEMENT_IMAGE_BYTES);
           if (bytes.byteLength > MAX_ANNOUNCEMENT_IMAGE_BYTES) throw new Error(`${image.name} ultrapassou 8 MB.`);
           const baseName = announcementImageName(image.name, false);
@@ -1370,7 +1364,6 @@ async function handleInteraction(interaction: Interaction) {
       try {
         for (const [index, file] of media.entries()) {
           const response = await fetch(file.url, { signal: AbortSignal.timeout(20_000) });
-          if (!response.ok) throw new Error(`Não foi possível obter ${file.name} (${response.status}).`);
           const bytes = await readBoundedAttachment(response, Math.min(MAX_ANNOUNCEMENT_MEDIA_BYTES, MAX_ANNOUNCEMENT_TOTAL_BYTES - totalDownloaded));
           totalDownloaded += bytes.byteLength;
           const safeName = `${index + 1}_${announcementMediaName(file.name)}`;
@@ -1427,6 +1420,9 @@ async function handleInteraction(interaction: Interaction) {
       if (openingTickets.has(key)) {
         await interaction.editReply("Seu ticket de compras já está sendo criado.");
         return;
+      }
+      if (openingTickets.size >= MAX_TICKET_OPENINGS) {
+        await respond(interaction, { content: "A central está processando outros atendimentos. Tente novamente.", ephemeral: true }); return;
       }
       openingTickets.add(key);
       try { await createTicket(interaction, "compras", purchaseData); }
@@ -1546,6 +1542,9 @@ async function handleInteraction(interaction: Interaction) {
       await interaction.editReply("Seu ticket já está sendo criado. Confira a resposta anterior.");
       return;
     }
+    if (openingTickets.size >= MAX_TICKET_OPENINGS) {
+      await interaction.editReply("A central está processando outros atendimentos. Tente novamente."); return;
+    }
     openingTickets.add(key);
     try { await createTicket(interaction, type); }
     finally { openingTickets.delete(key); }
@@ -1558,7 +1557,8 @@ async function handleInteraction(interaction: Interaction) {
     }
     const section = interaction.values[0] ?? "";
     if (!isAdminSection(section)) { await interaction.reply({ content: "Categoria inválida.", ephemeral: true }); return; }
-    await interaction.update(await buildAdminPanel(client, interaction.guild, section, shield.panelState())); return;
+    if (section === "performance" && !shield.isOwner(interaction.user.id)) { await interaction.reply({content:"Diagnóstico exclusivo do proprietário.",ephemeral:true}); return; }
+    await interaction.update(await buildAdminPanel(client, interaction.guild, section, shield.panelState(), section === "performance" ? panelResourceStats() : undefined)); return;
   }
 
   if (interaction.isButton() && (interaction.customId.startsWith("admin_confirm:") || interaction.customId.startsWith("admin_cancel:"))) {
@@ -1699,8 +1699,9 @@ async function handleInteraction(interaction: Interaction) {
       await interaction.update({ content: "Painel administrativo fechado.", embeds: [], components: [] });
       return;
     }
-    const section: AdminSection = rawSection === "roblox" || rawSection === "logs" || rawSection === "tickets" || rawSection === "security" ? rawSection : "home";
-    await interaction.update(await buildAdminPanel(client, interaction.guild, section, shield.panelState()));
+    const section: AdminSection = rawSection && isAdminSection(rawSection) ? rawSection : "home";
+    if (section === "performance" && !shield.isOwner(interaction.user.id)) { await interaction.reply({content:"Diagnóstico exclusivo do proprietário.",ephemeral:true}); return; }
+    await interaction.update(await buildAdminPanel(client, interaction.guild, section, shield.panelState(), section === "performance" ? panelResourceStats() : undefined));
     return;
   }
 
@@ -1759,6 +1760,9 @@ async function handleInteraction(interaction: Interaction) {
       if (openingTickets.has(key)) {
         await respond(interaction, { content: "Seu ticket já está sendo criado. Confira a resposta anterior.", ephemeral: true });
         return;
+      }
+      if (openingTickets.size >= MAX_TICKET_OPENINGS) {
+        await respond(interaction, { content: "A central está processando outros atendimentos. Tente novamente.", ephemeral: true }); return;
       }
       openingTickets.add(key);
       try { await createTicket(interaction, type); }
@@ -2007,7 +2011,13 @@ client.on(Events.InteractionCreate, async (interaction) => {
     console.log(`[INTERAÇÃO] Slash /${interaction.commandName} recebido (guild ${interaction.guildId ?? "DM"}).`);
   }
   try {
-    await handleInteraction(interaction);
+    const heavy = (interaction.isChatInputCommand() && interaction.commandName === "painel") || (interaction.isModalSubmit() && interaction.customId === "announcement_media_modal");
+    const release = heavy ? mediaWork.acquire() : null;
+    if (heavy && !release) {
+      if (interaction.isRepliable()) await interaction.reply({ content: "Outra publicação está em processamento. Tente novamente.", ephemeral: true });
+      return;
+    }
+    try { await handleInteraction(interaction); } finally { release?.(); }
   } catch (error) {
     console.error("Falha ao processar interação:", error);
     const discordCode =
@@ -2085,6 +2095,7 @@ registerVerificationOAuthRoutes(
 
 registerRobloxBridgeRoutes(app, client);
 startPersistenceRecovery();
+startRuntimeMonitor();
 
 async function respondHealth(
   _req: express.Request,
@@ -2102,6 +2113,7 @@ async function respondHealth(
     discordPingMs: connected ? client.ws.ping : null,
     persistence: storage,
     persistenceQueue: persistenceQueueStats(),
+    resourceLimits: { media: mediaWork.stats(), transcripts: archiveWork.stats(), ...shield.resourceStats() },
     emailVerification: oauthVerificationConfigured()
       ? "oauth2"
       : "discord_native",
@@ -2121,6 +2133,11 @@ const httpServer = app.listen(PORT, "0.0.0.0", () => {
   );
 });
 
+httpServer.requestTimeout = 30_000;
+httpServer.headersTimeout = 10_000;
+httpServer.keepAliveTimeout = 5_000;
+httpServer.maxConnections = 128;
+
 let shuttingDown = false;
 
 async function shutdown(signal: string): Promise<void> {
@@ -2130,6 +2147,7 @@ async function shutdown(signal: string): Promise<void> {
 
   console.log(`Encerramento gracioso iniciado por ${signal}.`);
 
+  stopRuntimeMonitor();
   httpServer.close();
   httpServer.closeIdleConnections();
   client.destroy();

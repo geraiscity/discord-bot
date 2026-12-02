@@ -1,11 +1,11 @@
 import { ActionRowBuilder, ButtonBuilder, ButtonStyle, StringSelectMenuBuilder } from "discord.js";
 
-export const ADMIN_SECTIONS = ["home", "security", "tickets", "logs", "roblox"] as const;
+export const ADMIN_SECTIONS = ["home", "security", "tickets", "logs", "roblox", "performance"] as const;
 export type AdminSection = typeof ADMIN_SECTIONS[number];
 export const SECURITY_SECTIONS = ["protection", "incidents", "backup", "authorizations", "verification"] as const;
 export type SecuritySection = typeof SECURITY_SECTIONS[number];
 
-const adminLabels: Record<AdminSection,string> = {home:"Início",security:"Segurança",tickets:"Tickets",logs:"Logs",roblox:"Roblox"};
+const adminLabels: Record<AdminSection,string> = {home:"Início",security:"Segurança",tickets:"Tickets",logs:"Logs",roblox:"Roblox",performance:"Desempenho"};
 export const securityLabels: Record<SecuritySection,string> = {protection:"Proteção",incidents:"Incidentes e logs",backup:"Backup e recuperação",authorizations:"Autorizações",verification:"Verificação de membros"};
 const actionLabels: Record<string,string> = {
   status:"Diagnóstico completo",protection_setup:"Concluir configuração da proteção",release:"Liberar bloqueio de raid",
