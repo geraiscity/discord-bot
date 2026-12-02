@@ -2,7 +2,14 @@ import { randomUUID } from "node:crypto";
 export type Confirmation = { guildId:string; userId:string; action:string; targetId?:string; expiresAt:number };
 export class AdminConfirmations {
   private readonly entries = new Map<string,Confirmation>();
-  constructor(private readonly now = Date.now, private readonly ttl = 120_000, private readonly limit = 100) {}
+  private readonly now: () => number;
+  private readonly ttl: number;
+  private readonly limit: number;
+  constructor(now = Date.now, ttl = 120_000, limit = 100) {
+    this.now=now;
+    this.ttl=ttl;
+    this.limit=limit;
+  }
   create(input: Omit<Confirmation,"expiresAt">): string | null {
     for (const [key,value] of this.entries) if (value.expiresAt <= this.now()) this.entries.delete(key);
     if (this.entries.size >= this.limit) return null;
