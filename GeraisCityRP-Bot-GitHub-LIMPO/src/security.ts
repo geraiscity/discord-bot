@@ -16,6 +16,7 @@ import {
   type PartialGuildMember,
 } from "discord.js";
 import { randomUUID } from "node:crypto";
+import { WorkLimit, readBoundedBody } from "./resource-limits.js";
 import { initialAutomationApproval, automaticInterventionsAllowed } from "./security-policy.js";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
@@ -207,7 +208,12 @@ export class GeraisShield {
   private readonly trustedAdminIds = new Set(securityEnvironment.trustedAdminIds);
   private incidents: Incident[] = [];
   private saveTimer: NodeJS.Timeout | null = null;
-  private saveChain: Promise<void> = Promise.resolve();
+  private saveRunning: Promise<void> | null = null;
+  private saveDirty = false;
+  private recoveryTimer: NodeJS.Timeout | null = null;
+  private readonly auditDelivery = new WorkLimit(12);
+  private readonly alertDelivery = new WorkLimit(8);
+  resourceStats() { return { auditDelivery: this.auditDelivery.stats(), alertDelivery: this.alertDelivery.stats() }; }
   private readonly snapshotTimers = new Map<string, NodeJS.Timeout>();
   private lastUrgentAt = 0;
   private backupFailure = false;
@@ -583,21 +589,31 @@ export class GeraisShield {
   }
 
   private queueSave(): void {
-    if (this.saveTimer) return;
+    this.saveDirty = true;
+    if (this.saveTimer || this.saveRunning) return;
     this.saveTimer = setTimeout(() => {
       this.saveTimer = null;
-      this.saveChain = this.saveChain.then(() => this.save());
+      void this.drainState();
     }, 1500);
     this.saveTimer.unref();
   }
 
+  private drainState(): Promise<void> {
+    if (this.saveRunning) return this.saveRunning;
+    if (!this.saveDirty) return Promise.resolve();
+    this.saveRunning = (async () => {
+      while (this.saveDirty) {
+        this.saveDirty = false;
+        await this.save();
+      }
+    })().finally(() => { this.saveRunning = null; if (this.saveDirty) this.queueSave(); });
+    return this.saveRunning;
+  }
+
   async flushState(): Promise<void> {
-    if (this.saveTimer) {
-      clearTimeout(this.saveTimer);
-      this.saveTimer = null;
-      this.saveChain = this.saveChain.then(() => this.save());
-    }
-    await this.saveChain;
+    if (this.saveTimer) { clearTimeout(this.saveTimer); this.saveTimer = null; }
+    await this.drainState();
+    if (this.saveDirty) await this.drainState();
   }
 
   private async save(): Promise<void> {
@@ -648,6 +664,12 @@ export class GeraisShield {
     await recordAuditEvent({ id: eventId, guildId: guild.id, category: presentation.category ?? "SYSTEM", title, createdAt: observedAt,
       payload: { details, fields: presentation.fields ?? [], severity: presentation.severity ?? "info", evidence: presentation.evidence ? { ...presentation.evidence, reason: safeAuditReason(presentation.evidence.reason) } : null } });
     if (!id) return;
+    const release = this.auditDelivery.acquire();
+    if (!release) {
+      if (!this.isCooling(`audit-overload:${guild.id}`, 60_000)) console.warn("[AUDITORIA] Limite de entrega simultânea; confira a fila de persistência.");
+      return;
+    }
+    try {
     const channel = await guild.channels.fetch(id).catch(() => null);
     const me = guild.members.me;
     if (channel?.type !== ChannelType.GuildText ||
@@ -686,16 +708,23 @@ export class GeraisShield {
     await channel.send({ embeds: [embed], allowedMentions: { parse: [] } }).catch(() => {
       if (!this.isCooling(`audit-log-send:${guild.id}:${id}`, 60_000)) console.warn("[AUDITORIA] Falha ao enviar log:", guild.id);
     });
+    } finally { release(); }
   }
 
   private async actorLabel(actorId: string | null): Promise<string> {
     if (!actorId) return "Não confirmado pelo Audit Log";
-    const user = this.client.users.cache.get(actorId) ?? await this.client.users.fetch(actorId).catch(() => null);
+    const user = this.client.users.cache.get(actorId) ?? await this.client.users.fetch(actorId, { cache: false }).catch(() => null);
     return `${user?.tag ?? "Nome indisponível"} (\`${actorId}\`)`;
   }
 
   private async alert(guild: Guild, title: string, details: string, urgent = false): Promise<boolean> {
     const incident = this.recordIncident(guild.id, title, details, urgent);
+    const release = this.alertDelivery.acquire();
+    if (!release) {
+      if (!this.isCooling(`alert-overload:${guild.id}`, 60_000)) console.warn("[Shield] Limite de entrega de alertas; incidentes registrados localmente quando possível.");
+      return false;
+    }
+    try {
     const embed = new EmbedBuilder()
       .setColor(urgent ? 0xed4245 : 0xfaa61a)
       .setTitle(`${urgent ? "🚨" : "🛡️"} ${title}`)
@@ -717,6 +746,7 @@ export class GeraisShield {
     // Sem fallback por DM: o incidente permanece registrado e a falha é sinalizada no console.
     if (!this.isCooling(`alert-delivery:${guild.id}`, 60_000)) console.warn(`[Shield] ${guild.id}: alerta privado não entregue.`);
     return false;
+    } finally { release(); }
   }
 
   async auditPanelAction(guild: Guild, userId: string, action: string, outcome: string, targetId?: string): Promise<void> {
@@ -1144,10 +1174,16 @@ export class GeraisShield {
     const current = this.lockdown;
     if (!current || current.guildId !== guild.id) return;
     const remaining = Math.max(0, current.expiresAt - Date.now());
-    setTimeout(() => {
-      if (this.lockdown !== current) return;
-      void this.restoreLockdown(guild).catch((error) => console.error("Shield/recuperação:", error));
-    }, remaining).unref();
+    this.scheduleLockdownTimer(guild, current, remaining);
+  }
+
+  private scheduleLockdownTimer(guild: Guild, current: Lockdown, delay: number): void {
+    if (this.recoveryTimer) clearTimeout(this.recoveryTimer);
+    this.recoveryTimer = setTimeout(() => {
+      this.recoveryTimer = null;
+      if (this.lockdown === current) void this.restoreLockdown(guild).catch(() => console.warn("Shield: falha de recuperação."));
+    }, delay);
+    this.recoveryTimer.unref();
   }
 
   private async restoreLockdown(guild: Guild): Promise<boolean> {
@@ -1159,12 +1195,14 @@ export class GeraisShield {
       const restored = latest.verificationLevel === 4;
       if (restored) await latest.setVerificationLevel(current.previousLevel as Guild["verificationLevel"], "Shield: fim do bloqueio emergencial");
       this.lockdown = null;
+      if (this.recoveryTimer) clearTimeout(this.recoveryTimer);
+      this.recoveryTimer = null;
       this.queueSave();
       await this.alert(guild, "Fim do bloqueio emergencial", restored ? "Nível de verificação anterior restaurado." : "A verificação foi modificada externamente; configuração atual preservada.");
       return true;
     } catch (error) {
       console.error("Shield: falha ao restaurar verificação", error);
-      setTimeout(() => { if (this.lockdown === current) void this.restoreLockdown(guild); }, 60_000).unref();
+      this.scheduleLockdownTimer(guild, current, 60_000);
       return false;
     } finally { this.recoveringLockdown = false; }
   }
@@ -1572,7 +1610,7 @@ export class GeraisShield {
       else {
         const url = oldGuild.iconURL({ extension: "png", size: 512 });
         if (url) {
-          const buffer = await fetch(url, { signal: AbortSignal.timeout(8000) }).then(async (r) => r.ok ? Buffer.from(await r.arrayBuffer()) : null).catch(() => null);
+          const buffer = await fetch(url, { signal: AbortSignal.timeout(8000) }).then(r => readBoundedBody(r, 2 * 1024 * 1024)).catch(() => null);
           if (buffer) await newGuild.setIcon(buffer, "Shield: reversão de ícone").catch(() => undefined);
         }
       }
