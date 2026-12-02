@@ -55,6 +55,7 @@ export interface VerificationConfig {
   channelId: string;
   roleId: string;
   updatedAt: number;
+  minAccountDays?: number;
 }
 
 let cachedConfig: VerificationConfig | null | undefined;
@@ -65,7 +66,8 @@ function validVerificationConfig(parsed: VerificationConfig | null): parsed is V
     typeof parsed.enabled === "boolean" &&
     /^\d{15,22}$/.test(parsed.guildId) &&
     /^\d{15,22}$/.test(parsed.channelId) &&
-    /^\d{15,22}$/.test(parsed.roleId)
+    /^\d{15,22}$/.test(parsed.roleId) &&
+    (parsed.minAccountDays === undefined || (Number.isInteger(parsed.minAccountDays) && parsed.minAccountDays >= 1 && parsed.minAccountDays <= 3650))
   );
 }
 
@@ -96,7 +98,10 @@ export async function saveVerificationConfig(config: VerificationConfig | null):
   return task;
 }
 
-export function buildVerificationPanelEmbed(role: Role): EmbedBuilder {
+export function effectiveMinAccountDays(config?: VerificationConfig | null): number {
+  return config?.minAccountDays ?? verificationEnvironment.minAccountDays;
+}
+export function buildVerificationPanelEmbed(role: Role, minDays = verificationEnvironment.minAccountDays): EmbedBuilder {
   return new EmbedBuilder()
     .setColor(0x57f287)
     .setAuthor({ name: "VERIFICAÇÃO" })
@@ -104,7 +109,7 @@ export function buildVerificationPanelEmbed(role: Role): EmbedBuilder {
     .setDescription(
       "Para liberar o acesso ao servidor, confirme sua conta pelo botão abaixo.\n\n" +
       `**Requisitos automáticos**\n` +
-      `• Conta do Discord criada há pelo menos **${verificationEnvironment.minAccountDays} dias**\n` +
+      `• Conta do Discord criada há pelo menos **${minDays} dias**\n` +
       "• Conta não pode ser um bot\n" +
       (verificationEnvironment.requireMembershipScreening
         ? "• Triagem/Regras do Discord concluídas, quando habilitadas\n"
@@ -142,10 +147,10 @@ export interface VerificationDecision {
   accountAgeDays: number;
 }
 
-export function evaluateVerification(member: GuildMember, options?: { skipNative?: boolean }): VerificationDecision {
+export function evaluateVerification(member: GuildMember, options?: { skipNative?: boolean; minAccountDays?: number }): VerificationDecision {
   return evaluateVerificationSignals({
     accountAgeMs: Math.max(0, Date.now() - member.user.createdTimestamp),
-    minAccountDays: verificationEnvironment.minAccountDays,
+    minAccountDays: options?.minAccountDays ?? verificationEnvironment.minAccountDays,
     isBot: member.user.bot,
     pending: member.pending,
     requireScreening: verificationEnvironment.requireMembershipScreening,
@@ -166,8 +171,10 @@ async function verificationRoleForMember(member: GuildMember): Promise<{ role: R
   return { role, error: null };
 }
 
-async function grantVerificationRole(member: GuildMember): Promise<{ ok: boolean; role: Role | null; message: string }> {
+async function grantVerificationRole(member: GuildMember, expected: VerificationConfig): Promise<{ ok: boolean; role: Role | null; message: string }> {
   const resolved = await verificationRoleForMember(member);
+  const current = await loadVerificationConfig();
+  if (!current?.enabled || current.updatedAt !== expected.updatedAt || current.roleId !== expected.roleId || current.guildId !== expected.guildId) return { ok: false, role: null, message: "A configuração mudou. Inicie a verificação novamente." };
   if (!resolved.role) return { ok: false, role: null, message: resolved.error ?? "Cargo de verificação indisponível." };
   if (!member.roles.cache.has(resolved.role.id)) {
     await member.roles.add(resolved.role, `Verificação: verificação aprovada para ${member.id}`);
@@ -203,7 +210,7 @@ export async function handleVerificationButton(interaction: ButtonInteraction): 
     await interaction.editReply("A verificação OAuth2 está temporariamente indisponível. Avise a administração.");
     return;
   }
-  const decision = evaluateVerification(member, { skipNative: usingOAuth });
+  const decision = evaluateVerification(member, { skipNative: usingOAuth, minAccountDays: effectiveMinAccountDays(config) });
   if (!decision.ok) {
     void recordVerificationEvent({
       guildId: interaction.guild.id,
@@ -246,7 +253,7 @@ export async function handleVerificationButton(interaction: ButtonInteraction): 
     return;
   }
 
-  const granted = await grantVerificationRole(member);
+  const granted = await grantVerificationRole(member, config);
   if (!granted.ok || !granted.role) {
     await interaction.editReply({ content: granted.message });
     return;
@@ -276,7 +283,7 @@ export async function completeOAuthVerification(
   if (!guild) return { ok: false, message: "O servidor configurado não está disponível para o bot." };
   const member = await guild.members.fetch({ user: userId, force: true }).catch(() => null);
   if (!member) return { ok: false, message: "Sua conta não foi encontrada dentro do servidor." };
-  const decision = evaluateVerification(member, { skipNative: true });
+  const decision = evaluateVerification(member, { skipNative: true, minAccountDays: effectiveMinAccountDays(config) });
   if (!decision.ok) {
     void recordVerificationEvent({ guildId, userId, approved: false, method: "oauth_email", accountAgeDays: decision.accountAgeDays, emailVerified, reason: decision.reason });
     return { ok: false, message: decision.reason.replace(/\*\*/g, "") };
@@ -286,13 +293,13 @@ export async function completeOAuthVerification(
     void recordVerificationEvent({ guildId, userId, approved: false, method: "oauth_email", accountAgeDays: decision.accountAgeDays, emailVerified: false, reason });
     return { ok: false, message: `${reason} Verifique o e-mail na sua conta do Discord e tente novamente.` };
   }
-  const granted = await grantVerificationRole(member);
+  const granted = await grantVerificationRole(member, config);
   if (!granted.ok) {
     void recordVerificationEvent({ guildId, userId, approved: false, method: "oauth_email", accountAgeDays: decision.accountAgeDays, emailVerified: true, reason: granted.message });
     return { ok: false, message: granted.message };
   }
   void recordVerificationEvent({ guildId, userId, approved: true, method: "oauth_email", accountAgeDays: decision.accountAgeDays, emailVerified: true });
-  return { ok: true, message: `Conta aprovada: mais de ${verificationEnvironment.minAccountDays} dias e e-mail confirmado pelo Discord. Seu cargo foi liberado.` };
+  return { ok: true, message: `Conta aprovada: mais de ${effectiveMinAccountDays(config)} dias e e-mail confirmado pelo Discord. Seu cargo foi liberado.` };
 }
 
 export function verificationStateFile(): string {

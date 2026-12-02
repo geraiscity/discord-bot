@@ -1,7 +1,4 @@
 import {
-  ActionRowBuilder,
-  ButtonBuilder,
-  ButtonStyle,
   ChannelType,
   Client,
   EmbedBuilder,
@@ -10,67 +7,27 @@ import {
 import { getRecentRobloxEvents, getRobloxBridgeStats, robloxBridgeConfigured } from "./roblox-bridge.js";
 import { parseTicketTopic } from "./ticket-meta.js";
 
-export type AdminSection = "home" | "roblox" | "logs" | "tickets" | "security";
+import { adminNavigation, securityNavigation, securityLabels, type AdminSection, type SecuritySection } from "./admin-menu.js";
+import { cachedPersistenceMode, persistenceQueueStats } from "./persistence.js";
+export type { AdminSection } from "./admin-menu.js";
 
 export type SecurityPanelState = {
   enabled: boolean;
   mode: "alerta" | "proteger";
   safeMode: boolean;
+  automationApproved: boolean;
+  maintenance: boolean;
+  backupFailure: boolean;
+  antiCopy: boolean;
+  autoSnapshots: boolean;
+  autoRestore: boolean;
+  strictTicketAcl: boolean;
+  lastBackupAt: number | null;
   logChannelId: string | null;
   incidentCount: number;
   allowedBotCount: number;
   trustedAdminCount: number;
 };
-
-function navigation(active: AdminSection): ActionRowBuilder<ButtonBuilder>[] {
-  const entries: Array<[AdminSection, string, string]> = [
-    ["home", "Início", "🏠"],
-    ["roblox", "Roblox", "🎮"],
-    ["logs", "Logs", "📋"],
-    ["tickets", "Tickets", "🎫"],
-    ["security", "Segurança", "🛡️"],
-  ];
-  return [
-    new ActionRowBuilder<ButtonBuilder>().addComponents(
-      entries.map(([id, label, emoji]) =>
-        new ButtonBuilder()
-          .setCustomId(`admin_panel:${id}`)
-          .setLabel(label)
-          .setEmoji(emoji)
-          .setStyle(id === active ? ButtonStyle.Primary : ButtonStyle.Secondary),
-      ),
-    ),
-    new ActionRowBuilder<ButtonBuilder>().addComponents(
-      new ButtonBuilder().setCustomId(`admin_panel:${active}:refresh`).setLabel("Atualizar").setEmoji("🔄").setStyle(ButtonStyle.Success),
-      new ButtonBuilder().setCustomId("admin_panel:close").setLabel("Fechar").setEmoji("✖️").setStyle(ButtonStyle.Danger),
-    ),
-  ];
-}
-
-function securityRows(state: SecurityPanelState): ActionRowBuilder<ButtonBuilder>[] {
-  return [
-    new ActionRowBuilder<ButtonBuilder>().addComponents(
-      new ButtonBuilder().setCustomId("admin_security:status").setLabel("Status").setEmoji("📊").setStyle(ButtonStyle.Secondary),
-      new ButtonBuilder().setCustomId("admin_security:toggle").setLabel(state.enabled ? "Desativar" : "Ativar").setEmoji(state.enabled ? "🔴" : "🟢").setStyle(state.enabled ? ButtonStyle.Danger : ButtonStyle.Success),
-      new ButtonBuilder().setCustomId("admin_security:mode").setLabel(state.mode === "proteger" ? "Modo: Proteger" : "Modo: Alertas").setEmoji("🛡️").setStyle(ButtonStyle.Primary),
-      new ButtonBuilder().setCustomId("admin_security:safe").setLabel(state.safeMode ? "Safe Mode: ON" : "Safe Mode: OFF").setEmoji("🟡").setStyle(state.safeMode ? ButtonStyle.Danger : ButtonStyle.Secondary),
-      new ButtonBuilder().setCustomId("admin_security:incidents").setLabel("Incidentes").setEmoji("🚨").setStyle(ButtonStyle.Secondary),
-    ),
-    new ActionRowBuilder<ButtonBuilder>().addComponents(
-      new ButtonBuilder().setCustomId("admin_security:snapshot_create").setLabel("Criar backup").setEmoji("💾").setStyle(ButtonStyle.Success),
-      new ButtonBuilder().setCustomId("admin_security:snapshot_preview").setLabel("Prévia backup").setEmoji("🔎").setStyle(ButtonStyle.Secondary),
-      new ButtonBuilder().setCustomId("admin_security:release").setLabel("Liberar raid").setEmoji("🔓").setStyle(ButtonStyle.Secondary),
-      new ButtonBuilder().setCustomId("admin_security:test").setLabel("Testar alerta").setEmoji("📣").setStyle(ButtonStyle.Secondary),
-      new ButtonBuilder().setCustomId("admin_security:config").setLabel("Configurações").setEmoji("⚙️").setStyle(ButtonStyle.Primary),
-    ),
-  ];
-}
-
-function uptimeText(seconds: number): string {
-  const hours = Math.floor(seconds / 3600);
-  const minutes = Math.floor((seconds % 3600) / 60);
-  return `${hours}h ${minutes}min`;
-}
 
 function ticketCounts(guild: Guild): { open: number; claimed: number; purchases: number } {
   let open = 0;
@@ -87,44 +44,26 @@ function ticketCounts(guild: Guild): { open: number; claimed: number; purchases:
   return { open, claimed, purchases };
 }
 
-export function buildAdminSecurityConfigPanel(guild: Guild, state: SecurityPanelState) {
+export function buildAdminSecurityConfigPanel(guild: Guild, state: SecurityPanelState, section: SecuritySection = "protection") {
   const embed = new EmbedBuilder()
     .setColor(0x2b2d31)
-    .setAuthor({ name: "SECURITY CENTER" })
-    .setTitle("⚙️ Configurações do Shield")
-    .setDescription("As configurações que antes ficavam espalhadas em `/seguranca` agora ficam aqui dentro do Painel Admin.")
-    .addFields(
-      { name: "Canal de segurança", value: state.logChannelId ? `<#${state.logChannelId}>` : "Não configurado", inline: true },
-      { name: "Bots permitidos", value: String(state.allowedBotCount), inline: true },
-      { name: "Equipe confiável", value: String(state.trustedAdminCount), inline: true },
-      { name: "Servidor", value: guild.name, inline: false },
-    )
-    .setTimestamp();
-
-  const configRows = [
-    new ActionRowBuilder<ButtonBuilder>().addComponents(
-      new ButtonBuilder().setCustomId("admin_security:bot_add").setLabel("Permitir bot").setEmoji("🤖").setStyle(ButtonStyle.Success),
-      new ButtonBuilder().setCustomId("admin_security:bot_remove").setLabel("Remover bot").setEmoji("🗑️").setStyle(ButtonStyle.Secondary),
-      new ButtonBuilder().setCustomId("admin_security:bot_list").setLabel("Listar bots").setEmoji("📋").setStyle(ButtonStyle.Secondary),
-      new ButtonBuilder().setCustomId("admin_security:team_add").setLabel("Adicionar equipe").setEmoji("👤").setStyle(ButtonStyle.Success),
-      new ButtonBuilder().setCustomId("admin_security:team_remove").setLabel("Remover equipe").setEmoji("➖").setStyle(ButtonStyle.Secondary),
-    ),
-    new ActionRowBuilder<ButtonBuilder>().addComponents(
-      new ButtonBuilder().setCustomId("admin_security:team_list").setLabel("Listar equipe").setEmoji("👥").setStyle(ButtonStyle.Secondary),
-      new ButtonBuilder().setCustomId("admin_security:log_channel").setLabel("Canal de logs").setEmoji("📋").setStyle(ButtonStyle.Primary),
-      new ButtonBuilder().setCustomId("admin_security:verification_publish").setLabel("Painel verificação").setEmoji("✅").setStyle(ButtonStyle.Primary),
-      new ButtonBuilder().setCustomId("admin_security:verification_status").setLabel("Status verificação").setEmoji("🔎").setStyle(ButtonStyle.Secondary),
-      new ButtonBuilder().setCustomId("admin_security:verification_disable").setLabel("Desativar verificação").setEmoji("⛔").setStyle(ButtonStyle.Danger),
-    ),
-    new ActionRowBuilder<ButtonBuilder>().addComponents(
-      new ButtonBuilder().setCustomId("admin_security:incident_detail").setLabel("Abrir incidente").setEmoji("🧾").setStyle(ButtonStyle.Secondary),
-      new ButtonBuilder().setCustomId("admin_security:snapshot_restore").setLabel("Restaurar backup").setEmoji("♻️").setStyle(ButtonStyle.Danger),
-      new ButtonBuilder().setCustomId("admin_security:back").setLabel("Voltar à Segurança").setEmoji("⬅️").setStyle(ButtonStyle.Secondary),
-    ),
-  ];
-
-  const nav = navigation("security");
-  return { embeds: [embed], components: [nav[0], ...configRows, nav[1]] };
+    .setTitle(securityLabels[section])
+    .setFooter({ text: guild.name + " • Segurança" });
+  if (section === "protection") embed.setDescription(state.mode === "proteger"
+    ? "Monitoramento contínuo e intervenções automáticas habilitados."
+    : state.maintenance ? "Monitoramento ativo. Intervenções em manutenção pelo host."
+    : state.automationApproved ? "Monitoramento ativo. Intervenções aguardam permissões e canal privado."
+    : "Monitoramento contínuo. Conclua a configuração após revisar bots autorizados e equipe confiável.");
+  if (section === "protection") embed.addFields({name:"Anti-nuke e anti-raid",value:state.enabled ? state.mode==="proteger"?"Monitoramento + intervenções condicionais":"Monitoramento / alertas":"Configuração pendente"},{name:"Anti-cópia",value:state.antiCopy?"Configurado":"Não configurado",inline:true},{name:"ACL de tickets",value:state.strictTicketAcl?"Regras estritas configuradas":"Regras estritas não configuradas",inline:true});
+  if (section === "incidents") embed.addFields(
+    { name: "Incidentes", value: String(state.incidentCount), inline: true },
+    { name: "Canal", value: state.logChannelId ? `<#${state.logChannelId}>` : "Não configurado", inline: true });
+  if (section === "backup") embed.addFields({name:"Agendamento",value:state.autoSnapshots?"Automático configurado":"Manual",inline:true},{name:"Restauração automática",value:state.autoRestore?"Configurada; sujeita a proteção ativa":"Não configurada",inline:true},{name:"Último backup identificado",value:state.lastBackupAt ? `<t:${Math.floor(state.lastBackupAt/1000)}:R>` : "Ainda não consultado"},{name:"Diagnóstico",value:state.backupFailure?"Falha detectada no backup automático":"Nenhuma falha automática observada nesta sessão"});
+  if (section === "authorizations") embed.addFields(
+    { name: "Bots permitidos", value: String(state.allowedBotCount), inline: true },
+    { name: "Equipe confiável", value: String(state.trustedAdminCount), inline: true });
+  if (section === "verification") embed.setDescription("Configure o canal e o cargo da verificação automática.");
+  return { embeds: [embed], components: securityNavigation(section, !state.automationApproved && !state.maintenance) };
 }
 
 export async function buildAdminPanel(
@@ -135,12 +74,12 @@ export async function buildAdminPanel(
 ) {
   const bridge = getRobloxBridgeStats();
   const tickets = ticketCounts(guild);
-  const persistence = process.env.DATABASE_URL?.trim() ? "PostgreSQL configurado" : "Armazenamento local/fallback";
+  const queue = persistenceQueueStats();
+  const persistence = cachedPersistenceMode() === "postgresql" ? "PostgreSQL" : process.env.DATABASE_URL?.trim() ? "Banco indisponível — fila local" : "Arquivo local";
 
   if (section === "roblox") {
     const embed = new EmbedBuilder()
       .setColor(0x3498db)
-      .setAuthor({ name: "CONTROL CENTER" })
       .setTitle("🎮 Roblox Bridge")
       .setDescription("Visão operacional da comunicação Roblox → Bot.")
       .addFields(
@@ -154,7 +93,7 @@ export async function buildAdminPanel(
       )
       .setFooter({ text: "Os detalhes completos ficam no banco; o Discord recebe os eventos relevantes." })
       .setTimestamp();
-    return { embeds: [embed], components: navigation(section) };
+    return { embeds: [embed], components: adminNavigation(section) };
   }
 
   if (section === "logs") {
@@ -167,78 +106,60 @@ export async function buildAdminPanel(
       : "Nenhum evento Roblox recebido desde que o bot ligou.";
     const embed = new EmbedBuilder()
       .setColor(0x5865f2)
-      .setAuthor({ name: "LOG CENTER" })
       .setTitle("📋 Eventos recentes")
       .setDescription(lines.slice(0, 3900))
       .addFields(
         { name: "Logs gerais", value: process.env.GERAIS_LOG_CHANNEL_ID ? `<#${process.env.GERAIS_LOG_CHANNEL_ID}>` : "Não configurado", inline: true },
-        { name: "security-alerts", value: process.env.SECURITY_ALERT_CHANNEL_ID ? `<#${process.env.SECURITY_ALERT_CHANNEL_ID}>` : process.env.SECURITY_LOG_CHANNEL_ID ? `<#${process.env.SECURITY_LOG_CHANNEL_ID}>` : "Não configurado", inline: true },
-        { name: "transcripts", value: process.env.TRANSCRIPT_CHANNEL_ID ? `<#${process.env.TRANSCRIPT_CHANNEL_ID}>` : process.env.TICKET_LOG_CHANNEL_ID ? `<#${process.env.TICKET_LOG_CHANNEL_ID}>` : "Não configurado", inline: true },
+        { name: "Segurança", value: securityState?.logChannelId ? `<#${securityState.logChannelId}>` : "Não configurado", inline: true },
+        { name: "Históricos", value: process.env.TRANSCRIPT_CHANNEL_ID ? `<#${process.env.TRANSCRIPT_CHANNEL_ID}>` : process.env.TICKET_LOG_CHANNEL_ID ? `<#${process.env.TICKET_LOG_CHANNEL_ID}>` : "Não configurado", inline: true },
       )
       .setTimestamp();
-    return { embeds: [embed], components: navigation(section) };
+    return { embeds: [embed], components: adminNavigation(section) };
   }
 
   if (section === "tickets") {
     const embed = new EmbedBuilder()
       .setColor(0xfee75c)
-      .setAuthor({ name: "CONTROL CENTER" })
       .setTitle("🎫 Tickets")
       .addFields(
         { name: "Abertos", value: String(tickets.open), inline: true },
         { name: "Assumidos", value: String(tickets.claimed), inline: true },
         { name: "Compras", value: String(tickets.purchases), inline: true },
-        { name: "Transcripts", value: process.env.TRANSCRIPT_CHANNEL_ID ? `<#${process.env.TRANSCRIPT_CHANNEL_ID}>` : process.env.TICKET_LOG_CHANNEL_ID ? `<#${process.env.TICKET_LOG_CHANNEL_ID}>` : "Canal não configurado", inline: false },
+        { name: "Históricos", value: process.env.TRANSCRIPT_CHANNEL_ID ? `<#${process.env.TRANSCRIPT_CHANNEL_ID}>` : process.env.TICKET_LOG_CHANNEL_ID ? `<#${process.env.TICKET_LOG_CHANNEL_ID}>` : "Canal não configurado", inline: false },
       )
       .setDescription("Use `/painel ticket` para publicar o painel visual. A categoria **Compras** já faz parte da central.")
       .setTimestamp();
-    return { embeds: [embed], components: navigation(section) };
+    return { embeds: [embed], components: adminNavigation(section) };
   }
 
   if (section === "security") {
-    const state = securityState ?? {
-      enabled: true,
-      mode: "alerta" as const,
-      safeMode: false,
-      logChannelId: process.env.SECURITY_ALERT_CHANNEL_ID ?? null,
-      incidentCount: 0,
-      allowedBotCount: 0,
-      trustedAdminCount: 0,
-    };
+    const state = securityState;
+    const automatic = state?.enabled && state.mode === "proteger";
     const embed = new EmbedBuilder()
-      .setColor(state.enabled ? (state.safeMode ? 0xfee75c : 0x57f287) : 0x747f8d)
-      .setAuthor({ name: "SECURITY CENTER" })
-      .setTitle("🛡️ Shield")
-      .setDescription("Todos os controles principais de segurança ficam aqui. O slash command `/seguranca` foi removido para deixar a lista de comandos limpa.")
+      .setColor(automatic ? 0x57f287 : 0xfee75c)
+      .setTitle("Central de Segurança")
       .addFields(
-        { name: "Estado", value: state.enabled ? "🟢 Ativo" : "🔴 Desativado", inline: true },
-        { name: "Modo", value: state.mode === "proteger" ? "Proteção automática" : "Somente alertas", inline: true },
-        { name: "Safe Mode", value: state.safeMode ? "🟡 Ativo" : "Desativado", inline: true },
-        { name: "Incidentes", value: String(state.incidentCount), inline: true },
-        { name: "Bots permitidos", value: String(state.allowedBotCount), inline: true },
-        { name: "Equipe confiável", value: String(state.trustedAdminCount), inline: true },
-        { name: "Canal de alertas", value: state.logChannelId ? `<#${state.logChannelId}>` : "Não configurado", inline: false },
+        { name: "Monitoramento", value: state?.enabled ? "Ativo continuamente" : "Configuração pendente", inline: true },
+        { name: "Intervenções", value: automatic ? "Automáticas" : "Somente alertas", inline: true },
+        { name: "Canal de segurança", value: state?.logChannelId ? `<#${state.logChannelId}>` : "Não configurado", inline: false },
       )
-      .setFooter({ text: "Ações sensíveis continuam restritas ao proprietário configurado." })
-      .setTimestamp();
-    const nav = navigation(section);
-    return { embeds: [embed], components: [nav[0], ...securityRows(state), nav[1]] };
+      .setFooter({ text: guild.name + " • Shield" });
+    return { embeds: [embed], components: securityNavigation() };
   }
 
   const embed = new EmbedBuilder()
     .setColor(0xFFD700)
-    .setAuthor({ name: "CONTROL CENTER" })
-    .setTitle("⚙️ Painel Administrativo")
-    .setDescription("Central privada do Discord + Roblox. Use os botões abaixo para navegar sem criar dezenas de comandos e canais.")
+    .setTitle("Central Administrativa")
+    .setDescription("Central privada. Selecione uma categoria abaixo.")
     .addFields(
       { name: "Bot", value: client.isReady() ? `🟢 Online • ${client.ws.ping}ms` : "🔴 Desconectado", inline: true },
-      { name: "Uptime", value: uptimeText(Math.floor(process.uptime())), inline: true },
-      { name: "Persistência", value: persistence, inline: true },
-      { name: "Roblox Bridge", value: robloxBridgeConfigured() ? `🟢 ${bridge.received} eventos` : "🟡 Aguardando configuração", inline: true },
+      { name: "Segurança", value: securityState?.enabled ? securityState.mode === "proteger" ? "Monitoramento + intervenções" : "Monitoramento / somente alertas" : "Configuração pendente", inline: true },
+      { name: "Persistência", value: persistence + (queue.rejectedWrites ? ` • ${queue.rejectedWrites} recusas` : ""), inline: true },
+
       { name: "Tickets abertos", value: String(tickets.open), inline: true },
-      { name: "Alertas Roblox", value: String(bridge.securityAlerts + bridge.economyAlerts), inline: true },
+
     )
     .setFooter({ text: "Administração integrada" })
     .setTimestamp();
-  return { embeds: [embed], components: navigation("home") };
+  return { embeds: [embed], components: adminNavigation("home") };
 }
