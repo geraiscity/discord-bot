@@ -1699,8 +1699,9 @@ async function handleInteraction(interaction: Interaction) {
       await interaction.update({ content: "Painel administrativo fechado.", embeds: [], components: [] });
       return;
     }
-    const section: AdminSection = isAdminSection(rawSection ?? "") ? rawSection as AdminSection : "home";
-    await interaction.update(await buildAdminPanel(client, interaction.guild, section, shield.panelState()));
+    const section: AdminSection = rawSection && isAdminSection(rawSection) ? rawSection : "home";
+    if (section === "performance" && !shield.isOwner(interaction.user.id)) { await interaction.reply({content:"Diagnóstico exclusivo do proprietário.",ephemeral:true}); return; }
+    await interaction.update(await buildAdminPanel(client, interaction.guild, section, shield.panelState(), section === "performance" ? panelResourceStats() : undefined));
     return;
   }
 
