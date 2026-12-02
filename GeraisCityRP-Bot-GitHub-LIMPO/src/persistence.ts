@@ -203,6 +203,7 @@ export function flushPersistence(): Promise<void> {
     if (!databaseUrl()) return;
     const db = await getPool();
     if (!db) return;
+    await db.query("select 1");
     for (const { name, entry } of await outbox.batch(50)) {
       await insertEntry(db, entry);
       await outbox.acknowledge(name);
@@ -436,4 +437,15 @@ export async function closePersistence(): Promise<void> {
   const current = pool;
   pool = null;
   await current.end().catch(() => undefined);
+}
+
+/** Counts persisted attempts, not unique members or pending local events. */
+export async function verificationAttemptCounts(guildId: string): Promise<{approved:number; denied:number} | null> {
+  const db = await getPool();
+  if (!db) return null;
+  try {
+    const result = await db.query<{approved:string;denied:string}>(
+      "select count(*) filter (where approved) as approved, count(*) filter (where not approved) as denied from gerais_verification_events where guild_id=$1", [guildId]);
+    return { approved:Number(result.rows[0].approved), denied:Number(result.rows[0].denied) };
+  } catch { return null; }
 }
