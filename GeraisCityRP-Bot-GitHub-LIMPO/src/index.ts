@@ -59,7 +59,7 @@ import {
   isAcceptedAnnouncementMedia,
   isAcceptedImage,
 } from "./announcement-utils.js";
-import { completeOAuthVerification, handleVerificationButton, loadVerificationConfig, effectiveMinAccountDays } from "./verification.js";
+import { completeOAuthVerification, handleVerificationButton, loadVerificationConfig, effectiveMinAccountDays, verificationResourceStats } from "./verification.js";
 import { buildVerificationSelectModal, VERIFICATION_SELECT_MODAL_ID, VERIFICATION_SETTINGS_MODAL_ID, parseAccountAgeDays } from "./verification-select.js";
 import { AdminConfirmations } from "./admin-confirmation.js";
 import { buildAdminSelect, isNativeAdminAction } from "./admin-select.js";
@@ -174,7 +174,7 @@ announcementCleanup.unref();
 
 const mediaWork = new WorkLimit(1);
 const archiveWork = new WorkLimit(2);
-function panelResourceStats() { return { "Mídia":mediaWork.stats(), "Históricos":archiveWork.stats(), ...shield.resourceStats() }; }
+function panelResourceStats() { return { "Mídia":mediaWork.stats(), "Históricos":archiveWork.stats(), "Verificação":verificationResourceStats(), ...shield.resourceStats() }; }
 const readBoundedAttachment = readBoundedBody;
 
 function announcementKey(guildId: string, userId: string): string {
