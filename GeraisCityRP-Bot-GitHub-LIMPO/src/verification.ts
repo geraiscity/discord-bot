@@ -61,6 +61,9 @@ export interface VerificationConfig {
 
 let cachedConfig: VerificationConfig | null | undefined;
 let configLoad: Promise<VerificationConfig | null> | null = null;
+export function cachedVerificationRoleId(guildId: string): string | null {
+  return cachedConfig?.guildId === guildId ? cachedConfig.roleId : null;
+}
 
 function validVerificationConfig(parsed: VerificationConfig | null): parsed is VerificationConfig {
   return Boolean(

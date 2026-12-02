@@ -1,3 +1,5 @@
+import { configuredCitizenIds, privateLogVisibility } from "./log-privacy.js";
+import { cachedVerificationRoleId } from "./verification.js";
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import type { Express, Request } from "express";
 import {
@@ -310,7 +312,8 @@ async function resolveTextChannel(client: Client, guild: Guild, id: string | und
   if (!id) return null;
   const channel = await guild.channels.fetch(id).catch(() => null);
   if (channel?.type !== ChannelType.GuildText) return null;
-  if (channel.permissionsFor(guild.roles.everyone)?.has(PermissionFlagsBits.ViewChannel) !== false) {
+  const verificationRole = cachedVerificationRoleId(guild.id);
+  if (!privateLogVisibility(channel,guild,[...configuredCitizenIds(),...(verificationRole?[verificationRole]:[])])) {
     console.warn(`[ROBLOX] Canal de logs ${id} sem privacidade confirmada; envio recusado.`);
     return null;
   }
