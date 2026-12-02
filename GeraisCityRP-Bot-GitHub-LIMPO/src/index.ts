@@ -6,6 +6,7 @@ import {
   ButtonStyle,
   ChannelType,
   Client,
+  Options,
   ContainerBuilder,
   EmbedBuilder,
   FileUploadBuilder,
@@ -37,6 +38,7 @@ import {
   type MessageCreateOptions,
 } from "discord.js";
 import express from "express";
+import { WorkLimit, readBoundedBody } from "./resource-limits.js";
 import { buildMediaPromo } from "./media-promo.js";
 import { GeraisShield, isDangerousSelfRole, securityEnvironment } from "./security.js";
 import { getMediaPromoInfo, type MediaPromoKind } from "./media-promo-utils.js";
@@ -126,6 +128,8 @@ for (const issue of configIssues) {
 if (configIssues.some(issue => issue.level === "error")) throw new Error("Configuração inválida; inicialização interrompida para proteger o servidor.");
 
 const client = new Client({
+  // A aplicação consulta mensagens diretamente; não precisa reter históricos no cache.
+  makeCache: Options.cacheWithLimits({ ...Options.DefaultMakeCacheSettings, MessageManager: 0 }),
   intents: [
     GatewayIntentBits.Guilds,
     GatewayIntentBits.GuildExpressions,
@@ -165,30 +169,9 @@ const announcementCleanup = setInterval(() => {
 }, 60_000);
 announcementCleanup.unref();
 
-async function readBoundedAttachment(response: Response, maxBytes: number): Promise<Buffer> {
-  const declared = Number(response.headers.get("content-length"));
-  if (maxBytes < 1 || declared > maxBytes) {
-    await response.body?.cancel().catch(() => undefined);
-    throw new Error("O arquivo ultrapassa o limite permitido.");
-  }
-  if (!response.body) throw new Error("Não foi possível ler o arquivo.");
-  const reader = response.body.getReader();
-  const chunks: Buffer[] = [];
-  let total = 0;
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      total += value.byteLength;
-      if (total > maxBytes) throw new Error("O arquivo ultrapassa o limite permitido.");
-      chunks.push(Buffer.from(value));
-    }
-    return Buffer.concat(chunks, total);
-  } catch (error) {
-    await reader.cancel().catch(() => undefined);
-    throw error;
-  } finally { reader.releaseLock(); }
-}
+const mediaWork = new WorkLimit(1);
+const archiveWork = new WorkLimit(2);
+const readBoundedAttachment = readBoundedBody;
 
 function announcementKey(guildId: string, userId: string): string {
   return `${guildId}:${userId}`;
@@ -508,35 +491,36 @@ async function updateTicketTopic(channel: TextChannel, meta: TicketMeta): Promis
 }
 
 async function buildTicketTranscript(channel: TextChannel, maxMessages = 5_000): Promise<{ transcript: Buffer; latestId: string | null }> {
-  const messages: Message[] = [];
+  const maxBytes = 7 * 1024 * 1024;
+  const header = Buffer.from(["Transcript de Ticket", `Canal: #${channel.name} (${channel.id})`,
+    `Servidor: ${channel.guild.name} (${channel.guild.id})`, `Gerado em: ${new Date().toISOString()}`, "=".repeat(72), ""].join("\n"));
+  const chunks: Buffer[] = [];
+  let bytes = header.byteLength, count = 0;
   let before: string | undefined;
-  while (messages.length < maxMessages) {
-    const page = await channel.messages.fetch({ limit: Math.min(100, maxMessages - messages.length), before, cache: false });
+  let latestId: string | null = null;
+  while (count < maxMessages) {
+    const limit = Math.min(100, maxMessages - count);
+    const page = await channel.messages.fetch({ limit, before, cache: false });
     if (!page.size) break;
-    messages.push(...page.values());
-    before = page.last()?.id;
-    if (page.size < 100) break;
+    latestId ??= page.first()?.id ?? null;
+    // Cada página vem da mais nova à mais antiga; apenas texto serializado permanece.
+    for (const message of page.values()) {
+      const content = message.content || "[sem texto]";
+      const attachments = [...message.attachments.values()].map(item => item.url);
+      const line = Buffer.from(`[${new Date(message.createdTimestamp).toISOString()}] ${message.author.tag} (${message.author.id}): ${content}` +
+        (attachments.length ? "\n  Anexos: " + attachments.join(" | ") : "") + "\n");
+      if (bytes + line.byteLength > maxBytes) throw new Error("Histórico excede 7 MiB; preserve o ticket para exportação manual.");
+      chunks.push(line); bytes += line.byteLength; count++;
+    }
+    const next = page.last()?.id;
+    if (!next || next === before) throw new Error("Paginação do histórico incompleta.");
+    before = next;
+    if (page.size < limit) break;
   }
-  if (messages.length >= maxMessages && before) {
-    const older = await channel.messages.fetch({ limit: 1, before, cache: false });
-    if (older.size) throw new Error("O ticket excede o limite de exportação automática. Preserve o canal e solicite uma exportação manual.");
-  }
-  const latestId = messages[0]?.id ?? null;
-  messages.sort((a, b) => a.createdTimestamp - b.createdTimestamp);
-  const lines = [
-    `Transcript de Ticket`,
-    `Canal: #${channel.name} (${channel.id})`,
-    `Servidor: ${channel.guild.name} (${channel.guild.id})`,
-    `Gerado em: ${new Date().toISOString()}`,
-    "=".repeat(72),
-  ];
-  for (const message of messages) {
-    const content = message.content || "[sem texto]";
-    const attachments = [...message.attachments.values()].map((item) => item.url);
-    lines.push(`[${new Date(message.createdTimestamp).toISOString()}] ${message.author.tag} (${message.author.id}): ${content}`);
-    if (attachments.length) lines.push(`  Anexos: ${attachments.join(" | ")}`);
-  }
-  return { transcript: Buffer.from(lines.join("\n"), "utf8"), latestId };
+  if (count >= maxMessages && before && (await channel.messages.fetch({ limit: 1, before, cache: false })).size)
+    throw new Error("O ticket excede o limite de exportação automática. Preserve o canal e solicite uma exportação manual.");
+  chunks.reverse();
+  return { transcript: Buffer.concat([header, ...chunks], bytes), latestId };
 }
 
 async function privateGeneralLogChannel(guild: NonNullable<Interaction["guild"]>, specificId?: string): Promise<TextChannel | null> {
@@ -693,6 +677,12 @@ async function closeTicket(channel: TextChannel, actorId: string): Promise<void>
 }
 
 async function archiveAndCloseTicket(channel: TextChannel, actorId: string): Promise<void> {
+  const release = archiveWork.acquire();
+  if (!release) throw new Error("Há dois históricos sendo exportados. Tente novamente; seu ticket permanece aberto.");
+  try { await archiveAndCloseTicketBounded(channel, actorId); } finally { release(); }
+}
+
+async function archiveAndCloseTicketBounded(channel: TextChannel, actorId: string): Promise<void> {
   const meta = ticketMetaFromChannel(channel);
   if (!meta) throw new Error("Este canal não é um ticket reconhecido.");
   const ticketType = meta.type;
@@ -1150,7 +1140,6 @@ async function handleInteraction(interaction: Interaction) {
         for (const image of panelAttachments) {
           console.log(`[TICKET-DEBUG] Baixando anexo ${image.name} (${image.size} bytes).`);
           const response = await fetch(image.url, { signal: AbortSignal.timeout(12_000) });
-          if (!response.ok) throw new Error(`Não foi possível obter ${image.name}.`);
           const bytes = await readBoundedAttachment(response, MAX_ANNOUNCEMENT_IMAGE_BYTES);
           if (bytes.byteLength > MAX_ANNOUNCEMENT_IMAGE_BYTES) throw new Error(`${image.name} ultrapassou 8 MB.`);
           const baseName = announcementImageName(image.name, false);
@@ -1370,7 +1359,6 @@ async function handleInteraction(interaction: Interaction) {
       try {
         for (const [index, file] of media.entries()) {
           const response = await fetch(file.url, { signal: AbortSignal.timeout(20_000) });
-          if (!response.ok) throw new Error(`Não foi possível obter ${file.name} (${response.status}).`);
           const bytes = await readBoundedAttachment(response, Math.min(MAX_ANNOUNCEMENT_MEDIA_BYTES, MAX_ANNOUNCEMENT_TOTAL_BYTES - totalDownloaded));
           totalDownloaded += bytes.byteLength;
           const safeName = `${index + 1}_${announcementMediaName(file.name)}`;
@@ -2007,7 +1995,13 @@ client.on(Events.InteractionCreate, async (interaction) => {
     console.log(`[INTERAÇÃO] Slash /${interaction.commandName} recebido (guild ${interaction.guildId ?? "DM"}).`);
   }
   try {
-    await handleInteraction(interaction);
+    const heavy = (interaction.isChatInputCommand() && interaction.commandName === "painel") || (interaction.isModalSubmit() && interaction.customId === "announcement_media_modal");
+    const release = heavy ? mediaWork.acquire() : null;
+    if (heavy && !release) {
+      if (interaction.isRepliable()) await interaction.reply({ content: "Outra publicação está em processamento. Tente novamente.", ephemeral: true });
+      return;
+    }
+    try { await handleInteraction(interaction); } finally { release?.(); }
   } catch (error) {
     console.error("Falha ao processar interação:", error);
     const discordCode =
@@ -2102,6 +2096,7 @@ async function respondHealth(
     discordPingMs: connected ? client.ws.ping : null,
     persistence: storage,
     persistenceQueue: persistenceQueueStats(),
+    resourceLimits: { media: mediaWork.stats(), transcripts: archiveWork.stats() },
     emailVerification: oauthVerificationConfigured()
       ? "oauth2"
       : "discord_native",
