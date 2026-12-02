@@ -48,6 +48,7 @@ import { syncBotCommands, type RegisteredGlobalCommand } from "./command-sync.js
 import { colorFromOption, config } from "./config.js";
 import { checkConfiguration } from "./config-check.js";
 import { inspectGuildConfiguration, type LogDestination } from "./deployment-check.js";
+import { privateLogVisibility } from "./log-privacy.js";
 import { buildTicketTopic, parseTicketTopic, type TicketMeta } from "./ticket-meta.js";
 import {
   MAX_ANNOUNCEMENT_IMAGE_BYTES,
@@ -531,7 +532,7 @@ async function privateGeneralLogChannel(guild: NonNullable<Interaction["guild"]>
   const id = specificId || process.env.GERAIS_LOG_CHANNEL_ID?.trim() || process.env.TICKET_LOG_CHANNEL_ID?.trim();
   if (!id) return null;
   const channel = await guild.channels.fetch(id).catch(() => null);
-  if (channel?.type !== ChannelType.GuildText || channel.permissionsFor(guild.roles.everyone)?.has(PermissionFlagsBits.ViewChannel) !== false) return null;
+  if (channel?.type !== ChannelType.GuildText || !privateLogVisibility(channel, guild, shield.citizenRoleIds(guild.id))) return null;
   return channel;
 }
 
@@ -562,7 +563,7 @@ async function sendTicketLog(
     return false;
   }
 
-  if (log.permissionsFor(guild.roles.everyone)?.has(PermissionFlagsBits.ViewChannel) !== false) {
+  if (!privateLogVisibility(log, guild, shield.citizenRoleIds(guild.id))) {
     console.error(`[TICKETS] Canal de logs ${id} não possui privacidade confirmada; envio recusado.`);
     return false;
   }
@@ -598,7 +599,7 @@ async function sendPartnershipLog(
   options: MessageCreateOptions,
 ): Promise<boolean> {
   const channel = await guild.channels.fetch(PARTNERSHIP_LOG_CHANNEL_ID).catch(() => null);
-  if (channel?.type !== ChannelType.GuildText || channel.permissionsFor(guild.roles.everyone)?.has(PermissionFlagsBits.ViewChannel) !== false) return false;
+  if (channel?.type !== ChannelType.GuildText || !privateLogVisibility(channel, guild, shield.citizenRoleIds(guild.id))) return false;
   return channel.send(options).then(() => true).catch(() => false);
 }
 
@@ -1657,6 +1658,16 @@ async function handleInteraction(interaction: Interaction) {
       await interaction.reply({content:"Confirmação antiga. Abra novamente o menu de backup.",ephemeral:true});return;
     }
 
+    if (action === "deployment_check") {
+      await interaction.deferReply({ephemeral:true});
+      const issues = await inspectGuildConfiguration(interaction.guild, deploymentDestinations(), [...new Set([...config.moderationRoleIds, ...moderationRoleIds(interaction.guild)])], config.ticketCategoryId, shield.citizenRoleIds(interaction.guild.id));
+      const errors=issues.filter(i=>i.level==="error").length;
+      const warnings=issues.length-errors;
+      const detail=issues.slice(0,20).map(i=>(i.level==="error"?"Erro: ":"Aviso: ")+i.message).join("\n").slice(0,3500);
+      const embed=new EmbedBuilder().setColor(errors?0xed4245:warnings?0xfee75c:0x57f287).setTitle("Validação da configuração").setDescription(detail||"Nenhuma inconsistência detectada nas verificações executadas.").addFields({name:"Resultado",value:`${errors} erros • ${warnings} avisos`},{name:"Escopo",value:shield.citizenRoleIds(interaction.guild.id).length?"Cargos Cidadão conhecidos; combinações individuais ainda precisam de teste.":"Cargo Cidadão não identificado. Configure a verificação ou CITIZEN_ROLE_IDS."}).setTimestamp();
+      if(issues.length>20)embed.addFields({name:"Limite",value:"Exibidos os primeiros 20 apontamentos."});
+      await interaction.editReply({embeds:[embed],allowedMentions:{parse:[]}});return;
+    }
     const directActions = new Set([
       "status", "incidents", "snapshot_create", "snapshot_preview", "release", "test",
       "bot_list", "team_list", "verification_status", "verification_disable",
@@ -1833,6 +1844,17 @@ async function handleInteraction(interaction: Interaction) {
 
 }
 
+function deploymentDestinations(): LogDestination[] {
+  return [
+        { name: "Logs gerais", id: process.env.GERAIS_LOG_CHANNEL_ID?.trim() || process.env.TICKET_LOG_CHANNEL_ID?.trim() || "" },
+        { name: "Segurança", id: shield.panelState().logChannelId || "" },
+        ...ticketTypes.map(type => ({ name: "Histórico de " + type.id, id: ticketLogChannelId(type.id), transcript: true })),
+        ...["CHANNELS", "ROLES", "MODERATION", "MEMBERS", "SYSTEM", "SECURITY", "RATINGS"].flatMap(category => {
+          const id = process.env[`AUDIT_${category}_CHANNEL_ID`]?.trim();
+          return id ? [{ name: "Auditoria " + category, id }] : [];
+        }),
+      ];
+}
 client.once(Events.ClientReady, async (readyClient) => {
   try {
     await shield.initialize();
@@ -1858,16 +1880,8 @@ client.once(Events.ClientReady, async (readyClient) => {
 
     const deploymentGuild = readyClient.guilds.cache.get(guildIds[0]);
     if (deploymentGuild) {
-      const destinations: LogDestination[] = [
-        { name: "Logs gerais", id: process.env.GERAIS_LOG_CHANNEL_ID?.trim() || process.env.TICKET_LOG_CHANNEL_ID?.trim() || "" },
-        { name: "Segurança", id: shield.panelState().logChannelId || "" },
-        ...ticketTypes.map(type => ({ name: "Histórico de " + type.id, id: ticketLogChannelId(type.id), transcript: true })),
-        ...["CHANNELS", "ROLES", "MODERATION", "MEMBERS", "SYSTEM", "SECURITY", "RATINGS"].flatMap(category => {
-          const id = process.env[`AUDIT_${category}_CHANNEL_ID`]?.trim();
-          return id ? [{ name: "Auditoria " + category, id }] : [];
-        }),
-      ];
-      const citizenIds = (process.env.CITIZEN_ROLE_IDS ?? "").split(",").map(id => id.trim()).filter(Boolean);
+      const destinations = deploymentDestinations();
+      const citizenIds = shield.citizenRoleIds(deploymentGuild.id);
       try {
         const issues = await inspectGuildConfiguration(deploymentGuild, destinations,
           [...new Set([...config.moderationRoleIds, ...moderationRoleIds(deploymentGuild)])], config.ticketCategoryId, citizenIds);
