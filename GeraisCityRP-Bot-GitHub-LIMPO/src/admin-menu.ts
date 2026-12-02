@@ -11,7 +11,7 @@ const actionLabels: Record<string,string> = {
   status:"Diagnóstico completo",protection_setup:"Concluir configuração da proteção",release:"Liberar bloqueio de raid",
   incidents:"Incidentes recentes",incident_detail:"Consultar incidente",log_channel:"Configurar canal de logs",test:"Testar alerta",
   snapshot_create:"Criar backup",snapshot_preview:"Consultar backup",snapshot_restore:"Restaurar backup",
-  bot_add:"Permitir bot",bot_remove:"Remover bot permitido",bot_list:"Listar bots permitidos",
+  bot_add:"Permitir bot",bot_remove:"Remover bot permitido",bot_list:"Listar bots permitidos",bot_add_id:"Autorizar bot externo por ID",bot_remove_id:"Remover bot externo por ID",
   team_add:"Adicionar equipe confiável",team_remove:"Remover equipe confiável",team_list:"Listar equipe confiável",
   verification_publish:"Configurar verificação",verification_status:"Status da verificação",verification_disable:"Desativar verificação",
 };
@@ -19,7 +19,7 @@ export const SECURITY_ACTIONS: Record<SecuritySection,readonly string[]> = {
   protection:["status","protection_setup","release"],
   incidents:["incidents","incident_detail","log_channel","test"],
   backup:["snapshot_create","snapshot_preview","snapshot_restore"],
-  authorizations:["bot_list","bot_add","bot_remove","team_list","team_add","team_remove"],
+  authorizations:["bot_list","bot_add","bot_remove","bot_add_id","bot_remove_id","team_list","team_add","team_remove"],
   verification:["verification_publish","verification_status","verification_disable"],
 };
 export function isAdminSection(value: string): value is AdminSection { return (ADMIN_SECTIONS as readonly string[]).includes(value); }
