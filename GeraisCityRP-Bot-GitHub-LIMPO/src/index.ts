@@ -2096,7 +2096,7 @@ async function respondHealth(
     discordPingMs: connected ? client.ws.ping : null,
     persistence: storage,
     persistenceQueue: persistenceQueueStats(),
-    resourceLimits: { media: mediaWork.stats(), transcripts: archiveWork.stats() },
+    resourceLimits: { media: mediaWork.stats(), transcripts: archiveWork.stats(), ...shield.resourceStats() },
     emailVerification: oauthVerificationConfigured()
       ? "oauth2"
       : "discord_native",
