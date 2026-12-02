@@ -53,8 +53,14 @@ async function inspect(guild:Guild,categoryId:string,ctx:Context,requirePublic:b
  if(children.some(c=>!("permissionsLocked" in c)||c.permissionsLocked!==true))throw Error("Há canais com permissões individuais. Sincronize somente os canais adequados manualmente ou escolha outra categoria.");
  const before=acl(category);
  if(!validAcl(before))throw Error("Permissões da categoria inválidas ou acima do limite.");
- const exempt=new Set([guild.id,citizen.id,...ctx.staffIds,...me.roles.cache.keys(),guild.ownerId,me.id]);
+ const botRoles=[...me.roles.cache.values()].filter(role=>role.managed&&role.tags?.botId===me.id).map(role=>role.id);
+ const exempt=new Set([guild.id,citizen.id,...ctx.staffIds,...botRoles,guild.ownerId,me.id]);
  if(before.some(a=>(BigInt(a.allow)&P.ViewChannel)!==0n&&!exempt.has(a.id)))throw Error("Existem permissões explícitas de acesso de outros cargos ou membros. Revise manualmente antes.");
+ if(requirePublic){
+  const allows=(id:string)=>before.some(a=>a.id===id&&(BigInt(a.allow)&P.ViewChannel)!==0n);
+  if(!me.permissions.has(P.Administrator)&&!allows(me.id)&&!botRoles.some(allows)&&!ctx.staffIds.some(id=>me.roles.cache.has(id)&&allows(id)))throw Error("O bot precisa de acesso explícito à categoria antes da mudança.");
+  for(const id of ctx.staffIds){const role=roles.get(id);if(role&&category.permissionsFor(role)?.has(P.ViewChannel)&&!role.permissions.has(P.Administrator)&&!allows(id))throw Error("A equipe depende de @everyone. Conceda acesso explícito ao cargo de equipe na categoria antes.");}
+ }
  if(requirePublic&&(!category.permissionsFor(guild.roles.everyone)?.has(P.ViewChannel)||!category.permissionsFor(citizen)?.has(P.ViewChannel)||children.some(c=>!c.permissionsFor(guild.roles.everyone)?.has(P.ViewChannel)||!c.permissionsFor(citizen)?.has(P.ViewChannel))))throw Error("Só é possível converter categorias já públicas. Canais privados nunca são abertos pelo assistente.");
  return {category,citizen,before,children:children.map(c=>c.id).sort(),childNames:children.map(c=>c.name)};
 }
