@@ -56,8 +56,10 @@ import {
   isAcceptedAnnouncementMedia,
   isAcceptedImage,
 } from "./announcement-utils.js";
-import { completeOAuthVerification, handleVerificationButton } from "./verification.js";
-import { buildVerificationSelectModal, VERIFICATION_SELECT_MODAL_ID } from "./verification-select.js";
+import { completeOAuthVerification, handleVerificationButton, loadVerificationConfig, effectiveMinAccountDays } from "./verification.js";
+import { buildVerificationSelectModal, VERIFICATION_SELECT_MODAL_ID, VERIFICATION_SETTINGS_MODAL_ID, parseAccountAgeDays } from "./verification-select.js";
+import { AdminConfirmations } from "./admin-confirmation.js";
+import { buildAdminSelect, isNativeAdminAction } from "./admin-select.js";
 import { oauthVerificationConfigured, registerVerificationOAuthRoutes } from "./verification-oauth.js";
 import { cachedPersistenceMode, closePersistence, persistenceMode, startPersistenceRecovery, persistenceQueueStats, recordTicketEvent, recordTicketRating } from "./persistence.js";
 import { buildAdminPanel, buildAdminSecurityConfigPanel, type AdminSection } from "./admin-panel.js";
@@ -1037,6 +1039,16 @@ function roleIdsFromPanelMessage(message: Message): string[] {
     .slice(0, 6);
 }
 
+const adminConfirmations = new AdminConfirmations();
+function sensitiveConfirmation(guildId:string,userId:string,action:string,targetId?:string) {
+  const nonce=adminConfirmations.create({guildId,userId,action,targetId});
+  if(!nonce) return {content:"Há muitas confirmações abertas. Tente novamente.",components:[]};
+  return {content:`Confirme a ação **${action}**${targetId ? " para o ID `"+targetId+"`" : ""}. Expira em 2 minutos.`,
+    components:[new ActionRowBuilder<ButtonBuilder>().addComponents(
+      new ButtonBuilder().setCustomId("admin_confirm:"+nonce).setLabel("Confirmar").setStyle(ButtonStyle.Danger),
+      new ButtonBuilder().setCustomId("admin_cancel:"+nonce).setLabel("Cancelar").setStyle(ButtonStyle.Secondary),
+    )]};
+}
 async function handleInteraction(interaction: Interaction) {
   if (interaction.guildId && (!shield.isTargetGuild(interaction.guildId) || (config.guildId && interaction.guildId !== config.guildId))) {
     if (interaction.isRepliable()) await interaction.reply({ content: "Este recurso está indisponível neste servidor.", ephemeral: true });
@@ -1427,15 +1439,35 @@ async function handleInteraction(interaction: Interaction) {
       }
       await interaction.deferReply({ ephemeral: true });
 
+      if (!shield.isOwner(interaction.user.id)) { await interaction.editReply("Controle exclusivo do proprietário."); return; }
       let result;
-      if (interaction.customId === VERIFICATION_SELECT_MODAL_ID) {
+      let auditAction = interaction.customId;
+      let auditTarget: string | undefined;
+      if (interaction.customId.startsWith("shield_cfg_select_")) {
+        const action=interaction.customId.slice("shield_cfg_select_".length);
+        if(!isNativeAdminAction(action)) {await interaction.editReply("Ação inválida.");return;}
+        if(action==="log_channel") {
+          const selected=interaction.fields.getSelectedChannels("selected",true,[ChannelType.GuildText]);
+          if(selected.size!==1){await interaction.editReply("Escolha um canal.");return;}
+          auditTarget=selected.firstKey();
+          result=await shield.panelAction(interaction.guild,interaction.user.id,action,{channelId:auditTarget});
+        } else {
+          const selected=interaction.fields.getSelectedUsers("selected",true);
+          if(selected.size!==1){await interaction.editReply("Escolha uma conta.");return;}
+          await interaction.editReply(sensitiveConfirmation(interaction.guild.id,interaction.user.id,action,selected.firstKey()));
+          return;
+        }
+      } else if (interaction.customId === VERIFICATION_SELECT_MODAL_ID || interaction.customId === VERIFICATION_SETTINGS_MODAL_ID) {
         if (!shield.isOwner(interaction.user.id)) { await interaction.editReply("Controle exclusivo do proprietário."); return; }
         const channels = interaction.fields.getSelectedChannels("canal", true, [ChannelType.GuildText]);
         const roles = interaction.fields.getSelectedRoles("cargo", true);
         if (channels.size !== 1 || roles.size !== 1) { await interaction.editReply("Selecione exatamente um canal e um cargo."); return; }
+        const age=interaction.customId===VERIFICATION_SETTINGS_MODAL_ID ? parseAccountAgeDays(interaction.fields.getTextInputValue("idade")) : undefined;
+        if(age===null){await interaction.editReply("Informe idade mínima de 1 a 3650 dias.");return;}
         result = await shield.panelAction(interaction.guild, interaction.user.id, "verification_publish", {
-          channelId: channels.firstKey(), roleId: roles.firstKey(),
+          channelId: channels.firstKey(), roleId: roles.firstKey(), minAccountDays:age,
         });
+        auditTarget=roles.firstKey();
       } else if (interaction.customId === "shield_cfg_verification_publish") {
         const channelId = parseSnowflakeReference(interaction.fields.getTextInputValue("canal"));
         const roleId = parseSnowflakeReference(interaction.fields.getTextInputValue("cargo"));
@@ -1459,6 +1491,12 @@ async function handleInteraction(interaction: Interaction) {
           await interaction.editReply("Ação de configuração desconhecida.");
           return;
         }
+        if (["bot_add","bot_remove","team_add","team_remove"].includes(action)) {
+          if(!parsedId){await interaction.editReply("ID inválido.");return;}
+          await interaction.editReply(sensitiveConfirmation(interaction.guild.id,interaction.user.id,action,parsedId));return;
+        }
+        auditAction=action;
+        auditTarget=parsedId??undefined;
         result = action === "incident"
           ? await shield.panelAction(interaction.guild, interaction.user.id, action, { incidentId: value.trim() })
           : action === "log_channel"
@@ -1467,6 +1505,7 @@ async function handleInteraction(interaction: Interaction) {
       }
 
       await interaction.editReply({ content: result.content, embeds: result.embeds });
+      if(auditAction!=="incident") void shield.auditPanelAction(interaction.guild,interaction.user.id,auditAction,result.content??"Resposta em embed",auditTarget).catch(()=>undefined);
       return;
     }
 
@@ -1519,6 +1558,21 @@ async function handleInteraction(interaction: Interaction) {
     const section = interaction.values[0] ?? "";
     if (!isAdminSection(section)) { await interaction.reply({ content: "Categoria inválida.", ephemeral: true }); return; }
     await interaction.update(await buildAdminPanel(client, interaction.guild, section, shield.panelState())); return;
+  }
+
+  if (interaction.isButton() && (interaction.customId.startsWith("admin_confirm:") || interaction.customId.startsWith("admin_cancel:"))) {
+    if(!interaction.guild || !shield.isOwner(interaction.user.id)) {await interaction.reply({content:"Controle exclusivo do proprietário.",ephemeral:true});return;}
+    const nonce=interaction.customId.split(":")[1]??"";
+    const confirmation=adminConfirmations.consume(nonce,interaction.guild.id,interaction.user.id);
+    if(!confirmation){await interaction.reply({content:"Confirmação expirada ou já utilizada.",ephemeral:true});return;}
+    if(interaction.customId.startsWith("admin_cancel:")) {await interaction.update({content:"Ação cancelada.",components:[]});return;}
+    await interaction.deferUpdate();
+    try {
+      const result=await shield.panelAction(interaction.guild,interaction.user.id,confirmation.action,{targetId:confirmation.targetId});
+      await interaction.editReply({content:result.content,embeds:result.embeds,components:[]});
+      void shield.auditPanelAction(interaction.guild,interaction.user.id,confirmation.action,result.content??"Resposta em embed",confirmation.targetId).catch(()=>undefined);
+    } catch { await interaction.editReply({content:"Não foi possível concluir a ação. Confira permissões e tente novamente.",components:[]}); }
+    return;
   }
 
   if ((interaction.isButton() && interaction.customId.startsWith("admin_security:")) ||
@@ -1574,7 +1628,8 @@ async function handleInteraction(interaction: Interaction) {
     if (action === "protection_confirm") {
       await interaction.deferUpdate();
       const result = await shield.panelAction(interaction.guild, interaction.user.id, action);
-      await interaction.editReply({ content: result.content, embeds: result.embeds, components: [] }); return;
+      await interaction.editReply({ content: result.content, embeds: result.embeds, components: [] });
+      void shield.auditPanelAction(interaction.guild,interaction.user.id,action,result.content??"Resposta em embed").catch(()=>undefined); return;
     }
     if (action === "config") {
       await interaction.update(buildAdminSecurityConfigPanel(interaction.guild, shield.panelState()));
@@ -1585,6 +1640,8 @@ async function handleInteraction(interaction: Interaction) {
       return;
     }
 
+    if(isNativeAdminAction(action)) {await interaction.showModal(buildAdminSelect(action));return;}
+    if(action==="bot_add_id" || action==="bot_remove_id") {await interaction.showModal(securitySingleIdModal("shield_cfg_"+action.replace("_id",""),"Autorizar bot por ID","ID da conta","Cole o ID do bot"));return;}
     const modalByAction: Record<string, ModalBuilder> = {
       bot_add: securitySingleIdModal("shield_cfg_bot_add", "Permitir bot", "ID do bot", "Cole o ID da conta do bot"),
       bot_remove: securitySingleIdModal("shield_cfg_bot_remove", "Remover bot", "ID do bot", "Cole o ID da conta do bot"),
@@ -1599,31 +1656,15 @@ async function handleInteraction(interaction: Interaction) {
       return;
     }
     if (action === "verification_publish") {
-      await interaction.showModal(buildVerificationSelectModal());
+      await interaction.showModal(buildVerificationSelectModal(effectiveMinAccountDays(await loadVerificationConfig())));
       return;
     }
 
     if (action === "snapshot_restore") {
-      const confirmation = new ActionRowBuilder<ButtonBuilder>().addComponents(
-        new ButtonBuilder().setCustomId("admin_security:restore_confirm").setLabel("Sim, restaurar").setEmoji("♻️").setStyle(ButtonStyle.Danger),
-        new ButtonBuilder().setCustomId("admin_security:restore_cancel").setLabel("Cancelar").setStyle(ButtonStyle.Secondary),
-      );
-      await interaction.reply({
-        content: "⚠️ **Confirmar restauração?** O Shield recriará cargos/canais ausentes usando o último snapshot.",
-        components: [confirmation],
-        ephemeral: true,
-      });
-      return;
+      await interaction.reply({...sensitiveConfirmation(interaction.guild.id,interaction.user.id,"snapshot_restore"),ephemeral:true});return;
     }
-    if (action === "restore_cancel") {
-      await interaction.update({ content: "Restauração cancelada.", components: [] });
-      return;
-    }
-    if (action === "restore_confirm") {
-      await interaction.deferReply({ ephemeral: true });
-      const result = await shield.panelAction(interaction.guild, interaction.user.id, "snapshot_restore");
-      await interaction.editReply({ content: result.content, embeds: result.embeds });
-      return;
+    if (action === "restore_confirm" || action === "restore_cancel") {
+      await interaction.reply({content:"Confirmação antiga. Abra novamente o menu de backup.",ephemeral:true});return;
     }
 
     const directActions = new Set([
@@ -1638,6 +1679,7 @@ async function handleInteraction(interaction: Interaction) {
     await interaction.deferReply({ ephemeral: true });
     const result = await shield.panelAction(interaction.guild, interaction.user.id, action);
     await interaction.editReply({ content: result.content, embeds: result.embeds });
+    if(["snapshot_create","release","test","verification_disable"].includes(action)) void shield.auditPanelAction(interaction.guild,interaction.user.id,action,result.content??"Resposta em embed").catch(()=>undefined);
     return;
   }
 
