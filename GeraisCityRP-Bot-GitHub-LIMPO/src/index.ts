@@ -61,6 +61,7 @@ import { buildVerificationSelectModal, VERIFICATION_SELECT_MODAL_ID } from "./ve
 import { oauthVerificationConfigured, registerVerificationOAuthRoutes } from "./verification-oauth.js";
 import { cachedPersistenceMode, closePersistence, persistenceMode, startPersistenceRecovery, persistenceQueueStats, recordTicketEvent, recordTicketRating } from "./persistence.js";
 import { buildAdminPanel, buildAdminSecurityConfigPanel, type AdminSection } from "./admin-panel.js";
+import { isAdminSection, isSecuritySection, securityActionAllowed } from "./admin-menu.js";
 import { getRobloxBridgeStats, registerRobloxBridgeRoutes, robloxBridgeConfigured } from "./roblox-bridge.js";
 import {
   buildRulesEmbed,
@@ -485,7 +486,7 @@ async function canManageTicketMembers(guild: NonNullable<Interaction["guild"]>, 
   return (await isTicketStaff(guild, userId)) || (process.env.TICKET_OWNER_CAN_MANAGE_MEMBERS === "true" && meta.ownerId === userId);
 }
 
-function canUseAdminPanel(interaction: ChatInputCommandInteraction | ButtonInteraction): boolean {
+function canUseAdminPanel(interaction: ChatInputCommandInteraction | ButtonInteraction | StringSelectMenuInteraction): boolean {
   if (!interaction.guild || !shield.isTargetGuild(interaction.guild.id)) return false;
   return shield.isOwner(interaction.user.id) || interaction.guild.ownerId === interaction.user.id || Boolean(interaction.memberPermissions?.has(PermissionFlagsBits.ManageGuild));
 }
@@ -1511,23 +1512,17 @@ async function handleInteraction(interaction: Interaction) {
     return;
   }
 
-  if (!interaction.isButton()) return;
-
-  if (interaction.customId === "verification_check") {
-    await handleVerificationButton(interaction);
-    return;
+  if (interaction.isStringSelectMenu() && interaction.customId === "admin_panel:navigate") {
+    if (!interaction.guild || !canUseAdminPanel(interaction)) {
+      await interaction.reply({ content: "Painel restrito à administração.", ephemeral: true }); return;
+    }
+    const section = interaction.values[0] ?? "";
+    if (!isAdminSection(section)) { await interaction.reply({ content: "Categoria inválida.", ephemeral: true }); return; }
+    await interaction.update(await buildAdminPanel(client, interaction.guild, section, shield.panelState())); return;
   }
 
-  if (interaction.customId === "ticket_start") {
-    await interaction.reply({
-      content: "**🎫 Central de Atendimento**\nSelecione no menu abaixo o assunto que corresponde à sua solicitação. A equipe do servidor atenderá você assim que possível.",
-      components: [ticketCategorySelect()],
-      ephemeral: true,
-    });
-    return;
-  }
-
-  if (interaction.customId.startsWith("admin_security:")) {
+  if ((interaction.isButton() && interaction.customId.startsWith("admin_security:")) ||
+      (interaction.isStringSelectMenu() && (interaction.customId === "admin_security:section" || interaction.customId.startsWith("admin_security_action:")))) {
     if (!interaction.guild || !canUseAdminPanel(interaction)) {
       await interaction.reply({ content: "⛔ Painel restrito à administração.", ephemeral: true }).catch(() => undefined);
       return;
@@ -1537,7 +1532,50 @@ async function handleInteraction(interaction: Interaction) {
       return;
     }
 
-    const action = interaction.customId.split(":")[1] ?? "";
+    let action = interaction.customId.split(":")[1] ?? "";
+    if (interaction.isStringSelectMenu()) {
+      const selected = interaction.values[0] ?? "";
+      if (interaction.customId === "admin_security:section") {
+        if (!isSecuritySection(selected)) { await interaction.reply({ content: "Categoria inválida.", ephemeral: true }); return; }
+        await interaction.update(buildAdminSecurityConfigPanel(interaction.guild, shield.panelState(), selected));
+        return;
+      }
+      const section = interaction.customId.split(":")[1] ?? "";
+      if (!isSecuritySection(section) || !securityActionAllowed(section, selected)) {
+        await interaction.reply({ content: "Ação inválida.", ephemeral: true }); return;
+      }
+      action = selected;
+    }
+    if (action.startsWith("page_")) {
+      const section = action.slice(5);
+      if (!isSecuritySection(section)) { await interaction.reply({ content: "Categoria inválida.", ephemeral: true }); return; }
+      await interaction.update(buildAdminSecurityConfigPanel(interaction.guild, shield.panelState(), section));
+      return;
+    }
+    if (["toggle", "mode", "safe"].includes(action)) {
+      await interaction.reply({ content: "O Shield monitora continuamente. Abra /painel-admin para acessar o novo painel.", ephemeral: true }); return;
+    }
+    if (action === "protection_setup") {
+      const state = shield.panelState();
+      if (state.automationApproved || state.maintenance) {
+        await interaction.reply({ content: "Consulte o diagnóstico da proteção; esta configuração já foi aprovada ou está em manutenção pelo host.", ephemeral: true }); return;
+      }
+      await interaction.reply({
+        content: "**Concluir configuração da proteção?** Revise a lista de bots permitidos e a equipe confiável antes de confirmar. O Shield poderá remover mensagens, restringir membros, expulsar bots não autorizados e reverter alterações conforme suas regras. A confirmação não desliga o monitoramento.",
+        components: [new ActionRowBuilder<ButtonBuilder>().addComponents(
+          new ButtonBuilder().setCustomId("admin_security:protection_confirm").setLabel("Confirmar proteção").setStyle(ButtonStyle.Success),
+          new ButtonBuilder().setCustomId("admin_security:protection_cancel").setLabel("Cancelar").setStyle(ButtonStyle.Secondary),
+        )], ephemeral: true,
+      }); return;
+    }
+    if (action === "protection_cancel") {
+      await interaction.update({ content: "Configuração não concluída. Monitoramento continua ativo.", components: [] }); return;
+    }
+    if (action === "protection_confirm") {
+      await interaction.deferUpdate();
+      const result = await shield.panelAction(interaction.guild, interaction.user.id, action);
+      await interaction.editReply({ content: result.content, embeds: result.embeds, components: [] }); return;
+    }
     if (action === "config") {
       await interaction.update(buildAdminSecurityConfigPanel(interaction.guild, shield.panelState()));
       return;
@@ -1589,7 +1627,7 @@ async function handleInteraction(interaction: Interaction) {
     }
 
     const directActions = new Set([
-      "status", "toggle", "mode", "safe", "incidents", "snapshot_create", "snapshot_preview", "release", "test",
+      "status", "incidents", "snapshot_create", "snapshot_preview", "release", "test",
       "bot_list", "team_list", "verification_status", "verification_disable",
     ]);
     if (!directActions.has(action)) {
@@ -1597,25 +1635,25 @@ async function handleInteraction(interaction: Interaction) {
       return;
     }
 
-    const stateChanging = new Set(["toggle", "mode", "safe", "snapshot_create", "release", "test", "verification_disable"]);
-    if (stateChanging.has(action)) {
-      await interaction.deferUpdate();
-      const result = await shield.panelAction(interaction.guild, interaction.user.id, action);
-      const onConfigPage = ["bot_list", "team_list", "verification_status", "verification_disable"].includes(action);
-      if (onConfigPage) {
-        await interaction.editReply(buildAdminSecurityConfigPanel(interaction.guild, shield.panelState()));
-      } else {
-        await interaction.editReply(await buildAdminPanel(client, interaction.guild, "security", shield.panelState()));
-      }
-      if (result.content || result.embeds?.length) {
-        await interaction.followUp({ content: result.content, embeds: result.embeds, ephemeral: true });
-      }
-      return;
-    }
-
     await interaction.deferReply({ ephemeral: true });
     const result = await shield.panelAction(interaction.guild, interaction.user.id, action);
     await interaction.editReply({ content: result.content, embeds: result.embeds });
+    return;
+  }
+
+  if (!interaction.isButton()) return;
+
+  if (interaction.customId === "verification_check") {
+    await handleVerificationButton(interaction);
+    return;
+  }
+
+  if (interaction.customId === "ticket_start") {
+    await interaction.reply({
+      content: "**🎫 Central de Atendimento**\nSelecione no menu abaixo o assunto que corresponde à sua solicitação. A equipe do servidor atenderá você assim que possível.",
+      components: [ticketCategorySelect()],
+      ephemeral: true,
+    });
     return;
   }
 
