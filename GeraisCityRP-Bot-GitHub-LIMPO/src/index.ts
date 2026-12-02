@@ -148,6 +148,8 @@ const shield = new GeraisShield(client);
 
 // Evita criar dois canais quando a mesma pessoa aperta o botão várias vezes.
 const openingTickets = new Set<string>();
+const MAX_TICKET_OPENINGS = 8;
+const MAX_TICKET_MUTATIONS = 12;
 
 
 type PendingAnnouncement = {
@@ -584,7 +586,7 @@ async function sendGeneralLog(guild: NonNullable<Interaction["guild"]>, options:
   });
 }
 async function logUserLabel(id: string): Promise<string> {
-  const user = client.users.cache.get(id) ?? await client.users.fetch(id).catch(() => null);
+  const user = client.users.cache.get(id) ?? await client.users.fetch(id, { cache: false }).catch(() => null);
   return `${user?.tag ?? "Nome indisponível"} (\`${id}\`)`;
 }
 
@@ -601,6 +603,7 @@ async function sendPartnershipLog(
 const ticketMutations = new Set<string>();
 async function withTicketMutation<T>(channelId: string, action: () => Promise<T>): Promise<T> {
   if (ticketMutations.has(channelId)) throw new Error("Outra operação neste ticket está em andamento. Tente novamente.");
+  if (ticketMutations.size >= MAX_TICKET_MUTATIONS) throw new Error("Muitas operações de ticket simultâneas. Tente novamente.");
   ticketMutations.add(channelId);
   try { return await action(); }
   finally { ticketMutations.delete(channelId); }
@@ -725,7 +728,7 @@ async function archiveAndCloseTicketBounded(channel: TextChannel, actorId: strin
   await channel.delete(`Ticket Final encerrado por ${actorId}`);
   void recordTicketEvent({ guildId: channel.guild.id, channelId: channel.id, ownerId: meta.ownerId, actorId, action: "closed" });
   void sendGeneralLog(channel.guild, { embeds: [new EmbedBuilder().setColor(0x57f287).setTitle("Ticket encerrado e histórico salvo").setDescription(`Canal: ${channel.name} (\`${channel.id}\`)\nTitular: ${ownerLabel}\nResponsável: ${actorLabel}\nAtendente: ${attendantLabel}`).setTimestamp()] });
-  const ticketOwner = await client.users.fetch(meta.ownerId).catch(() => null);
+  const ticketOwner = await client.users.fetch(meta.ownerId, { cache: false }).catch(() => null);
   if (ticketOwner) {
     await ticketOwner.send({
       embeds: [new EmbedBuilder()
@@ -1416,6 +1419,9 @@ async function handleInteraction(interaction: Interaction) {
         await interaction.editReply("Seu ticket de compras já está sendo criado.");
         return;
       }
+      if (openingTickets.size >= MAX_TICKET_OPENINGS) {
+        await respond(interaction, { content: "A central está processando outros atendimentos. Tente novamente.", ephemeral: true }); return;
+      }
       openingTickets.add(key);
       try { await createTicket(interaction, "compras", purchaseData); }
       finally { openingTickets.delete(key); }
@@ -1533,6 +1539,9 @@ async function handleInteraction(interaction: Interaction) {
     if (openingTickets.has(key)) {
       await interaction.editReply("Seu ticket já está sendo criado. Confira a resposta anterior.");
       return;
+    }
+    if (openingTickets.size >= MAX_TICKET_OPENINGS) {
+      await interaction.editReply("A central está processando outros atendimentos. Tente novamente."); return;
     }
     openingTickets.add(key);
     try { await createTicket(interaction, type); }
@@ -1747,6 +1756,9 @@ async function handleInteraction(interaction: Interaction) {
       if (openingTickets.has(key)) {
         await respond(interaction, { content: "Seu ticket já está sendo criado. Confira a resposta anterior.", ephemeral: true });
         return;
+      }
+      if (openingTickets.size >= MAX_TICKET_OPENINGS) {
+        await respond(interaction, { content: "A central está processando outros atendimentos. Tente novamente.", ephemeral: true }); return;
       }
       openingTickets.add(key);
       try { await createTicket(interaction, type); }
