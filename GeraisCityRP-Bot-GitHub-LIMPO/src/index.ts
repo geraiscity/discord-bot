@@ -57,6 +57,7 @@ import {
   isAcceptedImage,
 } from "./announcement-utils.js";
 import { completeOAuthVerification, handleVerificationButton } from "./verification.js";
+import { buildVerificationSelectModal, VERIFICATION_SELECT_MODAL_ID } from "./verification-select.js";
 import { oauthVerificationConfigured, registerVerificationOAuthRoutes } from "./verification-oauth.js";
 import { cachedPersistenceMode, closePersistence, persistenceMode, startPersistenceRecovery, persistenceQueueStats, recordTicketEvent, recordTicketRating } from "./persistence.js";
 import { buildAdminPanel, buildAdminSecurityConfigPanel, type AdminSection } from "./admin-panel.js";
@@ -225,29 +226,6 @@ function securitySingleIdModal(customId: string, title: string, label: string, p
     .addComponents(new ActionRowBuilder<TextInputBuilder>().addComponents(input));
 }
 
-function securityVerificationModal(): ModalBuilder {
-  const channel = new TextInputBuilder()
-    .setCustomId("canal")
-    .setLabel("ID do canal de verificação")
-    .setPlaceholder("Ex.: 123456789012345678")
-    .setStyle(TextInputStyle.Short)
-    .setRequired(true)
-    .setMaxLength(30);
-  const role = new TextInputBuilder()
-    .setCustomId("cargo")
-    .setLabel("ID do cargo entregue")
-    .setPlaceholder("Ex.: 123456789012345678")
-    .setStyle(TextInputStyle.Short)
-    .setRequired(true)
-    .setMaxLength(30);
-  return new ModalBuilder()
-    .setCustomId("shield_cfg_verification_publish")
-    .setTitle("Publicar verificação")
-    .addComponents(
-      new ActionRowBuilder<TextInputBuilder>().addComponents(channel),
-      new ActionRowBuilder<TextInputBuilder>().addComponents(role),
-    );
-}
 
 type RepliableInteraction = ChatInputCommandInteraction | ButtonInteraction | StringSelectMenuInteraction | ModalSubmitInteraction;
 type ReplyOptions = InteractionReplyOptions;
@@ -1449,7 +1427,15 @@ async function handleInteraction(interaction: Interaction) {
       await interaction.deferReply({ ephemeral: true });
 
       let result;
-      if (interaction.customId === "shield_cfg_verification_publish") {
+      if (interaction.customId === VERIFICATION_SELECT_MODAL_ID) {
+        if (!shield.isOwner(interaction.user.id)) { await interaction.editReply("Controle exclusivo do proprietário."); return; }
+        const channels = interaction.fields.getSelectedChannels("canal", true, [ChannelType.GuildText]);
+        const roles = interaction.fields.getSelectedRoles("cargo", true);
+        if (channels.size !== 1 || roles.size !== 1) { await interaction.editReply("Selecione exatamente um canal e um cargo."); return; }
+        result = await shield.panelAction(interaction.guild, interaction.user.id, "verification_publish", {
+          channelId: channels.firstKey(), roleId: roles.firstKey(),
+        });
+      } else if (interaction.customId === "shield_cfg_verification_publish") {
         const channelId = parseSnowflakeReference(interaction.fields.getTextInputValue("canal"));
         const roleId = parseSnowflakeReference(interaction.fields.getTextInputValue("cargo"));
         result = await shield.panelAction(interaction.guild, interaction.user.id, "verification_publish", {
@@ -1575,7 +1561,7 @@ async function handleInteraction(interaction: Interaction) {
       return;
     }
     if (action === "verification_publish") {
-      await interaction.showModal(securityVerificationModal());
+      await interaction.showModal(buildVerificationSelectModal());
       return;
     }
 
