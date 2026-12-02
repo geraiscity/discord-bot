@@ -326,8 +326,8 @@ export class GeraisShield {
         const missing = this.missingProtectionPermissions(guild);
         if (missing.length) return { content: "Permissões faltantes: " + missing.join(", ") };
         if (!this.logChannelId) return { content: "Configure primeiro um canal privado de segurança." };
-        await guild.channels.fetch(this.logChannelId, { force: true }).catch(() => null);
-        if (!this.privateAlertChannelReady(guild)) return { content: "Canal privado de segurança indisponível. Revise as permissões." };
+        const refreshed = await guild.channels.fetch(this.logChannelId, { force: true }).catch(() => null);
+        if (!refreshed || !this.privateAlertChannelReady(guild)) return { content: "Canal privado de segurança indisponível. Revise as permissões." };
         const delivered = await this.alert(guild, "Validação da proteção automática", "Teste de entrega antes da conclusão da configuração.");
         if (!delivered) return { content: "A entrega do alerta falhou. A configuração não foi concluída." };
         this.automaticApproved = true;
