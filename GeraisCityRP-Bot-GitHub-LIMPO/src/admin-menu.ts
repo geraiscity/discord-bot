@@ -2,12 +2,13 @@ import { ActionRowBuilder, ButtonBuilder, ButtonStyle, StringSelectMenuBuilder }
 
 export const ADMIN_SECTIONS = ["home", "security", "tickets", "logs", "roblox", "performance"] as const;
 export type AdminSection = typeof ADMIN_SECTIONS[number];
-export const SECURITY_SECTIONS = ["protection", "incidents", "backup", "authorizations", "verification"] as const;
+export const SECURITY_SECTIONS = ["protection", "incidents", "backup", "authorizations", "verification", "permissions"] as const;
 export type SecuritySection = typeof SECURITY_SECTIONS[number];
 
 const adminLabels: Record<AdminSection,string> = {home:"Início",security:"Segurança",tickets:"Tickets",logs:"Logs",roblox:"Roblox",performance:"Desempenho"};
-export const securityLabels: Record<SecuritySection,string> = {protection:"Proteção",incidents:"Incidentes e logs",backup:"Backup e recuperação",authorizations:"Autorizações",verification:"Verificação de membros"};
+export const securityLabels: Record<SecuritySection,string> = {protection:"Proteção",incidents:"Incidentes e logs",backup:"Backup e recuperação",authorizations:"Autorizações",verification:"Verificação de membros",permissions:"Gerenciamento de permissões"};
 const actionLabels: Record<string,string> = {
+  permission_scan:"Analisar categorias",permission_preview:"Prévia de restrição por categoria",permission_restore:"Prévia de recuperação",
   status:"Diagnóstico completo",deployment_check:"Validar canais e permissões",protection_setup:"Concluir configuração da proteção",release:"Liberar bloqueio de raid",
   incidents:"Incidentes recentes",incident_detail:"Consultar incidente",log_channel:"Configurar canal de logs",test:"Testar alerta",
   snapshot_create:"Criar backup",snapshot_preview:"Consultar backup",snapshot_restore:"Restaurar backup",
@@ -21,6 +22,7 @@ export const SECURITY_ACTIONS: Record<SecuritySection,readonly string[]> = {
   backup:["snapshot_create","snapshot_preview","snapshot_restore"],
   authorizations:["bot_list","bot_add","bot_remove","bot_add_id","bot_remove_id","team_list","team_add","team_remove"],
   verification:["verification_publish","verification_status","verification_disable"],
+  permissions:["permission_scan","permission_preview","permission_restore"],
 };
 export function isAdminSection(value: string): value is AdminSection { return (ADMIN_SECTIONS as readonly string[]).includes(value); }
 export function isSecuritySection(value: string): value is SecuritySection { return (SECURITY_SECTIONS as readonly string[]).includes(value); }
