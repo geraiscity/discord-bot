@@ -39,6 +39,7 @@ import {
 } from "discord.js";
 import express from "express";
 import { WorkLimit, readBoundedBody } from "./resource-limits.js";
+import { startRuntimeMonitor, stopRuntimeMonitor } from "./runtime-monitor.js";
 import { buildMediaPromo } from "./media-promo.js";
 import { GeraisShield, isDangerousSelfRole, securityEnvironment } from "./security.js";
 import { getMediaPromoInfo, type MediaPromoKind } from "./media-promo-utils.js";
@@ -173,6 +174,7 @@ announcementCleanup.unref();
 
 const mediaWork = new WorkLimit(1);
 const archiveWork = new WorkLimit(2);
+function panelResourceStats() { return { "Mídia":mediaWork.stats(), "Históricos":archiveWork.stats(), ...shield.resourceStats() }; }
 const readBoundedAttachment = readBoundedBody;
 
 function announcementKey(guildId: string, userId: string): string {
@@ -1555,7 +1557,8 @@ async function handleInteraction(interaction: Interaction) {
     }
     const section = interaction.values[0] ?? "";
     if (!isAdminSection(section)) { await interaction.reply({ content: "Categoria inválida.", ephemeral: true }); return; }
-    await interaction.update(await buildAdminPanel(client, interaction.guild, section, shield.panelState())); return;
+    if (section === "performance" && !shield.isOwner(interaction.user.id)) { await interaction.reply({content:"Diagnóstico exclusivo do proprietário.",ephemeral:true}); return; }
+    await interaction.update(await buildAdminPanel(client, interaction.guild, section, shield.panelState(), section === "performance" ? panelResourceStats() : undefined)); return;
   }
 
   if (interaction.isButton() && (interaction.customId.startsWith("admin_confirm:") || interaction.customId.startsWith("admin_cancel:"))) {
@@ -1696,7 +1699,7 @@ async function handleInteraction(interaction: Interaction) {
       await interaction.update({ content: "Painel administrativo fechado.", embeds: [], components: [] });
       return;
     }
-    const section: AdminSection = rawSection === "roblox" || rawSection === "logs" || rawSection === "tickets" || rawSection === "security" ? rawSection : "home";
+    const section: AdminSection = isAdminSection(rawSection ?? "") ? rawSection as AdminSection : "home";
     await interaction.update(await buildAdminPanel(client, interaction.guild, section, shield.panelState()));
     return;
   }
@@ -2091,6 +2094,7 @@ registerVerificationOAuthRoutes(
 
 registerRobloxBridgeRoutes(app, client);
 startPersistenceRecovery();
+startRuntimeMonitor();
 
 async function respondHealth(
   _req: express.Request,
@@ -2128,6 +2132,11 @@ const httpServer = app.listen(PORT, "0.0.0.0", () => {
   );
 });
 
+httpServer.requestTimeout = 30_000;
+httpServer.headersTimeout = 10_000;
+httpServer.keepAliveTimeout = 5_000;
+httpServer.maxConnections = 128;
+
 let shuttingDown = false;
 
 async function shutdown(signal: string): Promise<void> {
@@ -2137,6 +2146,7 @@ async function shutdown(signal: string): Promise<void> {
 
   console.log(`Encerramento gracioso iniciado por ${signal}.`);
 
+  stopRuntimeMonitor();
   httpServer.close();
   httpServer.closeIdleConnections();
   client.destroy();
