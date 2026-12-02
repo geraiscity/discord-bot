@@ -213,7 +213,8 @@ export class GeraisShield {
   private recoveryTimer: NodeJS.Timeout | null = null;
   private readonly auditDelivery = new WorkLimit(12);
   private readonly alertDelivery = new WorkLimit(8);
-  resourceStats() { return { auditDelivery: this.auditDelivery.stats(), alertDelivery: this.alertDelivery.stats() }; }
+  private readonly urgentDelivery = new WorkLimit(4);
+  resourceStats() { return { auditDelivery: this.auditDelivery.stats(), alertDelivery: this.alertDelivery.stats(), urgentDelivery: this.urgentDelivery.stats() }; }
   private readonly snapshotTimers = new Map<string, NodeJS.Timeout>();
   private lastUrgentAt = 0;
   private backupFailure = false;
@@ -719,7 +720,7 @@ export class GeraisShield {
 
   private async alert(guild: Guild, title: string, details: string, urgent = false): Promise<boolean> {
     const incident = this.recordIncident(guild.id, title, details, urgent);
-    const release = this.alertDelivery.acquire();
+    const release = (urgent ? this.urgentDelivery : this.alertDelivery).acquire();
     if (!release) {
       if (!this.isCooling(`alert-overload:${guild.id}`, 60_000)) console.warn("[Shield] Limite de entrega de alertas; incidentes registrados localmente quando possível.");
       return false;
