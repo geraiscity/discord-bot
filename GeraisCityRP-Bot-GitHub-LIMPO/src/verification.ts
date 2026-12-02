@@ -59,6 +59,7 @@ export interface VerificationConfig {
 }
 
 let cachedConfig: VerificationConfig | null | undefined;
+let configLoad: Promise<VerificationConfig | null> | null = null;
 
 function validVerificationConfig(parsed: VerificationConfig | null): parsed is VerificationConfig {
   return Boolean(
@@ -73,12 +74,20 @@ function validVerificationConfig(parsed: VerificationConfig | null): parsed is V
 
 export async function loadVerificationConfig(): Promise<VerificationConfig | null> {
   if (cachedConfig !== undefined) return cachedConfig;
+  if (configLoad) return configLoad;
+  configLoad = loadUncachedVerificationConfig().finally(() => { configLoad = null; });
+  return configLoad;
+}
+
+async function loadUncachedVerificationConfig(): Promise<VerificationConfig | null> {
   const databaseConfig = await loadStateFromDatabase<VerificationConfig>(DATABASE_STATE_KEY);
   let local: VerificationConfig | null = null;
   try {
     const parsed = JSON.parse(await readFile(STATE_FILE, "utf8")) as VerificationConfig;
     if (validVerificationConfig(parsed)) local = parsed;
   } catch { /* Arquivo ausente ou inválido. */ }
+  // Não sobrescreve uma atualização que terminou enquanto a leitura estava em andamento.
+  if (cachedConfig !== undefined) return cachedConfig;
   cachedConfig = validVerificationConfig(databaseConfig) ? databaseConfig : null;
   if (local && (!cachedConfig || local.updatedAt >= cachedConfig.updatedAt)) cachedConfig = local;
   return cachedConfig;
