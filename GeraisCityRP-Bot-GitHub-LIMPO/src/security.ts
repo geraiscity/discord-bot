@@ -16,6 +16,7 @@ import {
   type PartialGuildMember,
 } from "discord.js";
 import { randomUUID } from "node:crypto";
+import { initialAutomationApproval, automaticInterventionsAllowed } from "./security-policy.js";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import {
@@ -110,8 +111,7 @@ function boolEnv(name: string, fallback: boolean): boolean {
 export const securityEnvironment = {
   ownerId: process.env.SECURITY_OWNER_ID?.trim() ?? "",
   guildId: process.env.SECURITY_GUILD_ID?.trim() || process.env.DISCORD_GUILD_ID?.trim() || "",
-  defaultEnabled: process.env.SECURITY_ENABLED !== "false",
-  defaultMode: (process.env.SECURITY_MODE === "alerta" ? "alerta" : "proteger") as SecurityMode,
+  maintenance: process.env.SECURITY_MAINTENANCE === "true" || process.env.SECURITY_MODE === "alerta",
   defaultLogChannelId: process.env.SECURITY_ALERT_CHANNEL_ID?.trim() || process.env.SECURITY_LOG_CHANNEL_ID?.trim() || "",
   restrictManagementCommands: process.env.SECURITY_OWNER_ONLY_COMMANDS !== "false",
   blockInvites: process.env.SECURITY_BLOCK_INVITES !== "false",
@@ -178,10 +178,13 @@ export function isDangerousSelfRole(role: Role): boolean {
 }
 
 export class GeraisShield {
-  enabled = securityEnvironment.defaultEnabled;
-  mode: SecurityMode = securityEnvironment.defaultMode;
+  private initialized = false;
+  private automaticApproved = false;
+  private activatingProtection = false;
+  get enabled(): boolean { return this.initialized && validSnowflake(securityEnvironment.ownerId); }
+  get mode(): SecurityMode { return this.canAutomate() ? "proteger" : "alerta"; }
+  get safeMode(): boolean { return !this.canAutomate(); }
   logChannelId = securityEnvironment.defaultLogChannelId;
-  safeMode = false;
   private lockdown: Lockdown | null = null;
   private readonly joins = new SlidingCounter(20_000);
   private readonly messages = new SlidingCounter(10_000);
@@ -215,7 +218,33 @@ export class GeraisShield {
   isActive(guildId: string): boolean { return Boolean(validSnowflake(securityEnvironment.ownerId) && this.enabled && this.isTargetGuild(guildId)); }
   isAllowedBot(userId: string): boolean { return userId === this.client.user?.id || this.allowedBotIds.has(userId); }
   isTrustedAdmin(userId: string): boolean { return this.isOwner(userId) || this.trustedAdminIds.has(userId); }
-  private canAutomate(): boolean { return this.enabled && this.mode === "proteger" && !this.safeMode; }
+  private missingProtectionPermissions(guild: Guild): string[] {
+    const required = [
+      ["Ver registro de auditoria", PermissionFlagsBits.ViewAuditLog],
+      ["Gerenciar servidor", PermissionFlagsBits.ManageGuild],
+      ["Gerenciar canais", PermissionFlagsBits.ManageChannels],
+      ["Gerenciar mensagens", PermissionFlagsBits.ManageMessages],
+      ["Moderar membros", PermissionFlagsBits.ModerateMembers],
+      ["Expulsar membros", PermissionFlagsBits.KickMembers],
+      ["Banir membros", PermissionFlagsBits.BanMembers],
+      ["Gerenciar cargos", PermissionFlagsBits.ManageRoles],
+      ["Gerenciar webhooks", PermissionFlagsBits.ManageWebhooks],
+    ] as const;
+    return required.filter(([,flag]) => !guild.members.me?.permissions.has(flag)).map(([label]) => label);
+  }
+  private privateAlertChannelReady(guild: Guild): boolean {
+    const channel = guild.channels.cache.get(this.logChannelId);
+    const me = guild.members.me;
+    return channel?.type === ChannelType.GuildText && !!me &&
+      channel.permissionsFor(guild.roles.everyone)?.has(PermissionFlagsBits.ViewChannel) === false &&
+      channel.permissionsFor(me)?.has([PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.EmbedLinks]) === true;
+  }
+  private canAutomate(): boolean {
+    const guild = securityEnvironment.guildId ? this.client.guilds.cache.get(securityEnvironment.guildId) :
+      this.client.guilds.cache.size === 1 ? this.client.guilds.cache.first() : undefined;
+    return automaticInterventionsAllowed(this.automaticApproved, securityEnvironment.maintenance,
+      this.enabled && !!guild && this.missingProtectionPermissions(guild).length === 0 && this.privateAlertChannelReady(guild));
+  }
 
 
   panelState() {
@@ -223,6 +252,8 @@ export class GeraisShield {
       enabled: this.enabled,
       mode: this.mode,
       safeMode: this.safeMode,
+      automationApproved: this.automaticApproved,
+      maintenance: securityEnvironment.maintenance,
       logChannelId: this.logChannelId || null,
       incidentCount: this.incidents.length,
       allowedBotCount: this.allowedBotIds.size,
@@ -269,7 +300,7 @@ export class GeraisShield {
           .addFields(
             { name: "Estado", value: this.enabled ? "🟢 Ligado" : "🔴 Desligado", inline: true },
             { name: "Modo", value: this.mode === "proteger" ? "Proteção automática" : "Somente alertas", inline: true },
-            { name: "Safe Mode", value: this.safeMode ? "🟡 ATIVO" : "Desativado", inline: true },
+            
             { name: "Anti-cópia", value: securityEnvironment.antiCopy ? "Ativo" : "Desativado", inline: true },
             { name: "Risk Score", value: `Limite: **${securityEnvironment.riskThreshold}**`, inline: true },
             { name: "Anti-nuke", value: `${securityEnvironment.destructiveThreshold} ações / 30s`, inline: true },
@@ -283,24 +314,27 @@ export class GeraisShield {
       };
     }
 
-    if (action === "toggle") {
-      this.enabled = !this.enabled;
-      this.queueSave();
-      await this.alert(guild, "Proteção alterada", `O proprietário ${this.enabled ? "ativou" : "desativou"} o Shield.`);
-      return { content: `Shield ${this.enabled ? "🟢 ativado" : "🔴 desativado"}.` };
-    }
+    if (["toggle", "mode", "safe"].includes(action)) return { content: "O monitoramento do Shield é permanente. Use o novo painel." };
 
-    if (action === "mode") {
-      this.mode = this.mode === "proteger" ? "alerta" : "proteger";
-      this.queueSave();
-      return { content: `Modo alterado para **${this.mode === "proteger" ? "proteção automática" : "somente alertas"}**.` };
-    }
-
-    if (action === "safe") {
-      this.safeMode = !this.safeMode;
-      this.queueSave();
-      await this.alert(guild, "Safe Mode alterado", this.safeMode ? "Punições automáticas foram pausadas pelo proprietário." : "Punições automáticas foram reativadas pelo proprietário.", true);
-      return { content: this.safeMode ? "🟡 Safe Mode ativado." : "🟢 Safe Mode desativado." };
+    if (action === "protection_confirm") {
+      if (!this.enabled) return { content: "A configuração do proprietário ainda não está válida." };
+      if (securityEnvironment.maintenance) return { content: "Manutenção definida no host. Revise SECURITY_MAINTENANCE e SECURITY_MODE antes de concluir." };
+      if (this.activatingProtection) return { content: "Já existe uma validação de proteção em andamento." };
+      this.activatingProtection = true;
+      try {
+        await guild.members.fetchMe({ force: true });
+        const missing = this.missingProtectionPermissions(guild);
+        if (missing.length) return { content: "Permissões faltantes: " + missing.join(", ") };
+        if (!this.logChannelId) return { content: "Configure primeiro um canal privado de segurança." };
+        await guild.channels.fetch(this.logChannelId, { force: true }).catch(() => null);
+        if (!this.privateAlertChannelReady(guild)) return { content: "Canal privado de segurança indisponível. Revise as permissões." };
+        const delivered = await this.alert(guild, "Validação da proteção automática", "Teste de entrega antes da conclusão da configuração.");
+        if (!delivered) return { content: "A entrega do alerta falhou. A configuração não foi concluída." };
+        this.automaticApproved = true;
+        this.queueSave();
+        await this.flushState();
+        return { content: "✅ Configuração concluída. O Shield seguirá monitorando e aplicando intervenções conforme as regras e permissões disponíveis." };
+      } finally { this.activatingProtection = false; }
     }
 
     if (action === "release") {
@@ -484,9 +518,7 @@ export class GeraisShield {
       }
     }
     if (stored) {
-      if (typeof stored.enabled === "boolean") this.enabled = stored.enabled;
-      if (stored.mode === "alerta" || stored.mode === "proteger") this.mode = stored.mode;
-      if (typeof stored.safeMode === "boolean") this.safeMode = stored.safeMode;
+      this.automaticApproved = initialAutomationApproval(stored);
       if (typeof stored.logChannelId === "string" && (!stored.logChannelId || validSnowflake(stored.logChannelId))) this.logChannelId = stored.logChannelId;
       if (stored.lockdown && this.isTargetGuild(stored.lockdown.guildId) && Number.isFinite(stored.lockdown.expiresAt) && Number.isInteger(stored.lockdown.previousLevel) && stored.lockdown.previousLevel >= 0 && stored.lockdown.previousLevel < 4) this.lockdown = stored.lockdown;
       for (const id of Array.isArray(stored.allowedBotIds) ? stored.allowedBotIds : []) if (typeof id === "string" && validSnowflake(id)) this.allowedBotIds.add(id);
@@ -501,9 +533,9 @@ export class GeraisShield {
       this.incidents = [...new Map([...databaseIncidents, ...this.incidents].map(item => [item.id, item])).values()].sort((a,b) => a.createdAt - b.createdAt).slice(-200);
     }
     if (!securityEnvironment.ownerId || !validSnowflake(securityEnvironment.ownerId)) {
-      this.enabled = false;
-      console.error("SHIELD DESATIVADO: configure SECURITY_OWNER_ID.");
+      console.error("SHIELD: configure SECURITY_OWNER_ID para autorizar a proteção.");
     }
+    this.initialized = true;
     if (!this.logChannelId) console.warn("Shield: sem canal de logs; alertas ficarão registrados sem envio por DM.");
 
     for (const guild of this.client.guilds.cache.values()) {
@@ -543,14 +575,14 @@ export class GeraisShield {
       const tempfile = `${STATE_FILE}.${process.pid}.tmp`;
       const state: PersistedState = {
         updatedAt: Date.now(),
-        enabled: this.enabled,
-        mode: this.mode,
+        enabled: true,
+        mode: this.automaticApproved ? "proteger" : "alerta",
         logChannelId: this.logChannelId,
         lockdown: this.lockdown,
         allowedBotIds: [...this.allowedBotIds],
         trustedAdminIds: [...this.trustedAdminIds],
         incidents: this.incidents.slice(-200),
-        safeMode: this.safeMode,
+        safeMode: !this.automaticApproved,
       };
       await writeFile(tempfile, JSON.stringify(state, null, 2), { mode: 0o600 });
       await rename(tempfile, STATE_FILE);
@@ -762,7 +794,7 @@ export class GeraisShield {
             .addFields(
               { name: "Estado", value: this.enabled ? "🟢 Ligado" : "🔴 Desligado", inline: true },
               { name: "Modo", value: this.mode === "proteger" ? "Proteção automática" : "Somente alertas", inline: true },
-              { name: "Safe Mode", value: this.safeMode ? "🟡 ATIVO — sem punições automáticas" : "Desativado", inline: true },
+              
               { name: "Anti-cópia", value: securityEnvironment.antiCopy ? "Ativo" : "Desativado", inline: true },
               { name: "Risk Score", value: `Limite: **${securityEnvironment.riskThreshold}**`, inline: true },
               { name: "Anti-nuke", value: `${securityEnvironment.destructiveThreshold} ações / 30s`, inline: true },
@@ -780,31 +812,8 @@ export class GeraisShield {
         return;
       }
 
-      if (subcommand === "ativar" || subcommand === "desativar") {
-        this.enabled = subcommand === "ativar";
-        this.queueSave();
-        await interaction.reply({ content: `Shield ${this.enabled ? "ativado" : "desativado"}.`, ephemeral: true });
-        await this.alert(interaction.guild, "Proteção alterada", `O proprietário ${this.enabled ? "ativou" : "desativou"} o Shield.`);
-        return;
-      }
-
-      if (subcommand === "modo") {
-        this.mode = interaction.options.getString("tipo", true) === "alerta" ? "alerta" : "proteger";
-        this.queueSave();
-        await interaction.reply({ content: `Modo alterado para **${this.mode}**.`, ephemeral: true });
-        return;
-      }
-
-      if (subcommand === "safemode") {
-        this.safeMode = interaction.options.getString("estado", true) === "ativar";
-        this.queueSave();
-        await interaction.reply({
-          content: this.safeMode
-            ? "🟡 Safe Mode ativado. O Shield continuará detectando e registrando incidentes, mas não aplicará punições/reversões automáticas."
-            : "🟢 Safe Mode desativado. As ações automáticas voltam a seguir o modo de proteção configurado.",
-          ephemeral: true,
-        });
-        await this.alert(interaction.guild, "Safe Mode alterado", this.safeMode ? "Punições automáticas foram pausadas pelo proprietário." : "Punições automáticas foram reativadas pelo proprietário.", true);
+      if (["ativar", "desativar", "modo", "safemode"].includes(subcommand)) {
+        await interaction.reply({ content: "O Shield monitora continuamente. Configure a proteção em /painel-admin.", ephemeral: true });
         return;
       }
 
@@ -1031,7 +1040,7 @@ export class GeraisShield {
     }
 
     if (count < securityEnvironment.joinThreshold || this.isCooling(`raid:${member.guild.id}`, 60_000)) return;
-    await this.alert(member.guild, "Possível raid: entradas em massa", `${count} contas entraram em até 20 segundos. ${this.canAutomate() ? "Elevando a verificação por 15 minutos." : this.safeMode ? "Safe Mode: apenas alerta, sem restrição automática." : "Modo alerta: nenhuma restrição aplicada."}`, true);
+    await this.alert(member.guild, "Possível raid: entradas em massa", `${count} contas entraram em até 20 segundos. ${this.canAutomate() ? "Elevando a verificação por 15 minutos." : "Monitoramento: nenhuma restrição aplicada."}`, true);
     if (!this.canAutomate() || this.lockdown || this.pendingLockdown) return;
     this.pendingLockdown = true;
     try {
@@ -1102,7 +1111,7 @@ export class GeraisShield {
     const removed = removalAttempted && await message.delete().then(() => true).catch(() => false);
     const violationCount = this.violations.record(`${message.guildId}:${message.author.id}`);
     if (!this.isCooling(`msg:${message.guildId}:${message.author.id}:${reason}`, 20_000)) {
-      await this.alert(message.guild, "Mensagem suspeita identificada", `Autor: <@${message.author.id}> • canal: <#${message.channelId}> • tipo: **${reason}**. ${removed ? "Mensagem removida." : removalAttempted ? "Falha na remoção; revise as permissões." : this.safeMode ? "Safe Mode: somente alerta." : "Somente alerta."}\nO conteúdo original não é copiado para os logs.`, detection === "possivel_token");
+      await this.alert(message.guild, "Mensagem suspeita identificada", `Autor: <@${message.author.id}> • canal: <#${message.channelId}> • tipo: **${reason}**. ${removed ? "Mensagem removida." : removalAttempted ? "Falha na remoção; revise as permissões." : "Somente alerta."}\nO conteúdo original não é copiado para os logs.`, detection === "possivel_token");
     }
     if (this.canAutomate() && violationCount >= 3 && !this.isCooling(`spam-timeout:${message.guildId}:${message.author.id}`, 60_000)) {
       const member = await message.guild.members.fetch({ user: message.author.id, force: true }).catch(() => null);
