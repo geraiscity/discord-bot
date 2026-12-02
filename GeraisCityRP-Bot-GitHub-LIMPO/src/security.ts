@@ -361,6 +361,7 @@ export class GeraisShield {
         await guild.members.fetchMe({ force: true });
         await guild.roles.fetch();
         await loadVerificationConfig();
+        if (!this.citizenRoleIds(guild.id).length) return { content: "Configure primeiro a verificação de membros ou CITIZEN_ROLE_IDS para validar a privacidade do cargo Cidadão." };
         const missing = this.missingProtectionPermissions(guild);
         if (missing.length) return { content: "Permissões faltantes: " + missing.join(", ") };
         if (!this.logChannelId) return { content: "Configure primeiro um canal privado de segurança." };
