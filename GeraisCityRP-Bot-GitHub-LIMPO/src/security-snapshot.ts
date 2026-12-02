@@ -176,12 +176,16 @@ export async function loadGuildSnapshot(guildId: string): Promise<GuildSnapshot 
   const fromDatabase = await loadLatestSnapshotFromDatabase<GuildSnapshot | (Omit<GuildSnapshot, "version"> & { version: 2 })>(guildId);
   let latest = fromDatabase ? normalizeSnapshot(fromDatabase, guildId) : null;
   const dir = join(HISTORY_DIR, guildId);
-  const history = (await readdir(dir).catch(() => [])).filter(name => /^snapshot-\d+\.json$/.test(name)).sort().reverse();
-  for (const path of [...history.map(name => join(dir, name)), SNAPSHOT_FILE]) {
+  const history = (await readdir(dir).catch(() => [])).filter(name => /^snapshot-\d+\.json$/.test(name))
+    .sort((a,b)=>Number(b.slice(9,-5))-Number(a.slice(9,-5)));
+  // A cópia principal pode ser mais recente; histórico é ordenado pelo timestamp gravado.
+  for (const path of [SNAPSHOT_FILE, ...history.map(name=>join(dir,name))]) {
+    const stamp = path === SNAPSHOT_FILE ? null : Number(path.slice(path.lastIndexOf("snapshot-")+9,-5));
+    if (stamp !== null && latest && stamp <= latest.createdAt) break;
     try {
-      const parsed = normalizeSnapshot(JSON.parse(await readFile(path, "utf8")), guildId);
-      if (parsed && (!latest || parsed.createdAt > latest.createdAt)) latest = parsed;
-    } catch { /* tenta outras cópias disponíveis */ }
+      const parsed = normalizeSnapshot(JSON.parse(await readFile(path,"utf8")),guildId);
+      if (parsed && (stamp===null || parsed.createdAt===stamp) && (!latest || parsed.createdAt>latest.createdAt)) latest=parsed;
+    } catch { /* tenta a próxima cópia válida */ }
   }
   return latest;
 }
