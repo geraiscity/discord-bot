@@ -49,6 +49,8 @@ import { colorFromOption, config } from "./config.js";
 import { checkConfiguration } from "./config-check.js";
 import { inspectGuildConfiguration, type LogDestination } from "./deployment-check.js";
 import { privateLogVisibility } from "./log-privacy.js";
+import { cleanReport, closingEmbed, closingModal, type ClosingReport } from "./closing-report.js";
+import { startVoicePresence } from "./voice-presence.js";
 import { buildTicketTopic, parseTicketTopic, type TicketMeta } from "./ticket-meta.js";
 import {
   MAX_ANNOUNCEMENT_IMAGE_BYTES,
@@ -134,6 +136,7 @@ const client = new Client({
   makeCache: Options.cacheWithLimits({ ...Options.DefaultMakeCacheSettings, MessageManager: 0 }),
   intents: [
     GatewayIntentBits.Guilds,
+    ...(process.env.VOICE_CHANNEL_ID?.trim() ? [GatewayIntentBits.GuildVoiceStates] : []),
     GatewayIntentBits.GuildExpressions,
     GatewayIntentBits.GuildIntegrations,
     ...(securityEnvironment.ownerId ? [
@@ -299,7 +302,7 @@ function ticketActionButtons(disabled = false): ActionRowBuilder<ButtonBuilder> 
 
 function ticketCloseConfirmButtons(): ActionRowBuilder<ButtonBuilder> {
   return new ActionRowBuilder<ButtonBuilder>().addComponents(
-    new ButtonBuilder().setCustomId("ticket_close_confirm").setLabel("Confirmar fechamento").setStyle(ButtonStyle.Danger),
+    new ButtonBuilder().setCustomId("ticket_close_confirm").setLabel("Resumir e fechar").setStyle(ButtonStyle.Danger),
     new ButtonBuilder().setCustomId("ticket_close_cancel").setLabel("Cancelar").setStyle(ButtonStyle.Secondary),
   );
 }
@@ -496,12 +499,12 @@ async function updateTicketTopic(channel: TextChannel, meta: TicketMeta): Promis
   await channel.setTopic(buildTicketTopic(meta), "Tickets: metadados do atendimento");
 }
 
-async function buildTicketTranscript(channel: TextChannel, maxMessages = 5_000): Promise<{ transcript: Buffer; latestId: string | null }> {
+async function buildTicketTranscript(channel: TextChannel, maxMessages = 5_000): Promise<{ transcript: Buffer; latestId: string | null; messages: number; attachments: number }> {
   const maxBytes = 7 * 1024 * 1024;
   const header = Buffer.from(["Transcript de Ticket", `Canal: #${channel.name} (${channel.id})`,
     `Servidor: ${channel.guild.name} (${channel.guild.id})`, `Gerado em: ${new Date().toISOString()}`, "=".repeat(72), ""].join("\n"));
   const chunks: Buffer[] = [];
-  let bytes = header.byteLength, count = 0;
+  let bytes = header.byteLength, count = 0, messages = 0, attachmentCount = 0;
   let before: string | undefined;
   let latestId: string | null = null;
   while (count < maxMessages) {
@@ -511,6 +514,10 @@ async function buildTicketTranscript(channel: TextChannel, maxMessages = 5_000):
     latestId ??= page.first()?.id ?? null;
     // Cada página vem da mais nova à mais antiga; apenas texto serializado permanece.
     for (const message of page.values()) {
+      if (!message.author.bot && !message.system) {
+        messages++;
+        attachmentCount += message.attachments.size;
+      }
       const content = message.content || "[sem texto]";
       const attachments = [...message.attachments.values()].map(item => item.url);
       const line = Buffer.from(`[${new Date(message.createdTimestamp).toISOString()}] ${message.author.tag} (${message.author.id}): ${content}` +
@@ -526,7 +533,7 @@ async function buildTicketTranscript(channel: TextChannel, maxMessages = 5_000):
   if (count >= maxMessages && before && (await channel.messages.fetch({ limit: 1, before, cache: false })).size)
     throw new Error("O ticket excede o limite de exportação automática. Preserve o canal e solicite uma exportação manual.");
   chunks.reverse();
-  return { transcript: Buffer.concat([header, ...chunks], bytes), latestId };
+  return { transcript: Buffer.concat([header, ...chunks], bytes), latestId, messages, attachments: attachmentCount };
 }
 
 async function privateGeneralLogChannel(guild: NonNullable<Interaction["guild"]>, specificId?: string): Promise<TextChannel | null> {
@@ -679,17 +686,17 @@ async function removeTicketMemberUnlocked(channel: TextChannel, actorId: string,
   return `<@${userId}> foi removido do ticket.`;
 }
 
-async function closeTicket(channel: TextChannel, actorId: string): Promise<void> {
-  return withTicketMutation(channel.id, () => archiveAndCloseTicket(channel, actorId));
+async function closeTicket(channel: TextChannel, actorId: string, report: ClosingReport): Promise<void> {
+  return withTicketMutation(channel.id, () => archiveAndCloseTicket(channel, actorId, report));
 }
 
-async function archiveAndCloseTicket(channel: TextChannel, actorId: string): Promise<void> {
+async function archiveAndCloseTicket(channel: TextChannel, actorId: string, report: ClosingReport): Promise<void> {
   const release = archiveWork.acquire();
   if (!release) throw new Error("Há dois históricos sendo exportados. Tente novamente; seu ticket permanece aberto.");
-  try { await archiveAndCloseTicketBounded(channel, actorId); } finally { release(); }
+  try { await archiveAndCloseTicketBounded(channel, actorId, report); } finally { release(); }
 }
 
-async function archiveAndCloseTicketBounded(channel: TextChannel, actorId: string): Promise<void> {
+async function archiveAndCloseTicketBounded(channel: TextChannel, actorId: string, report: ClosingReport): Promise<void> {
   const meta = ticketMetaFromChannel(channel);
   if (!meta) throw new Error("Este canal não é um ticket reconhecido.");
   const ticketType = meta.type;
@@ -706,19 +713,12 @@ async function archiveAndCloseTicketBounded(channel: TextChannel, actorId: strin
   const [ownerLabel, actorLabel, attendantLabel] = await Promise.all([logUserLabel(meta.ownerId), logUserLabel(actorId), meta.claimedBy ? logUserLabel(meta.claimedBy) : Promise.resolve("Não assumido")]);
   const transcriptFile = new AttachmentBuilder(archive.transcript, { name: `transcript-${channel.id}.txt` });
   const logged = await sendTicketLog(channel.guild, ticketType, {
-    embeds: [new EmbedBuilder()
-      .setColor(0xed4245)
-      .setTitle("📁 Histórico exportado para encerramento")
-      .addFields(
-        { name: "Canal", value: `${channel.name} • \`${channel.id}\``, inline: false },
-        { name: "Titular", value: ownerLabel, inline: true },
-        { name: "Fechado por", value: actorLabel, inline: true },
-        { name: "Atendente", value: attendantLabel, inline: true },
-        { name: "Abertura", value: `<t:${Math.floor(channel.createdTimestamp / 1000)}:F>`, inline: true },
-        { name: "Duração até a exportação", value: `${Math.max(0, Math.floor((Date.now() - channel.createdTimestamp) / 60000))} minuto(s)`, inline: true },
-        { name: "Convidados cadastrados", value: String(meta.addedUserIds.length), inline: true },
-      )
-      .setTimestamp()],
+    embeds: [closingEmbed({
+      category: ticketTypes.find(item => item.id === ticketType)!.label, report,
+      channelId: channel.id, channelName: channel.name, ownerId: meta.ownerId, actorId,
+      claimedBy: meta.claimedBy, guests: meta.addedUserIds.length, opened: channel.createdTimestamp,
+      archived: Date.now(), messages: archive.messages, attachments: archive.attachments,
+    })],
     files: [transcriptFile],
     allowedMentions: { parse: [] },
   });
@@ -1316,6 +1316,22 @@ async function handleInteraction(interaction: Interaction) {
   }
 
   if (interaction.isModalSubmit()) {
+    if (interaction.customId.startsWith("ticket_finish:")) {
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+      const channel = await fetchInteractionTextChannel(interaction);
+      if (!channel || interaction.customId !== "ticket_finish:" + channel.id) {
+        await interaction.editReply("Abra o formulário novamente no ticket correto.");
+        return;
+      }
+      try {
+        const report = cleanReport(interaction.fields.getTextInputValue("reason"), interaction.fields.getTextInputValue("outcome"));
+        await closeTicket(channel, interaction.user.id, report);
+        await interaction.editReply("Ticket encerrado e histórico salvo.").catch(() => undefined);
+      } catch (error) {
+        await interaction.editReply(error instanceof Error ? error.message : "Não foi possível fechar o ticket.");
+      }
+      return;
+    }
     if (interaction.customId === "announcement_media_modal") {
       await interaction.deferReply({ ephemeral: true });
       if (!interaction.guild) {
@@ -1691,6 +1707,10 @@ async function handleInteraction(interaction: Interaction) {
   }
 
   if (!interaction.isButton()) return;
+  if (interaction.customId === "ticket_close_confirm" && interaction.channelId) {
+    await interaction.showModal(closingModal(interaction.channelId));
+    return;
+  }
 
   if (interaction.customId === "verification_check") {
     await handleVerificationButton(interaction);
@@ -1806,28 +1826,12 @@ async function handleInteraction(interaction: Interaction) {
       await interaction.editReply("Somente o titular ou a equipe pode fechar este ticket.");
       return;
     }
-    await interaction.editReply({ content: "Tem certeza? O transcript será salvo antes de remover o canal.", components: [ticketCloseConfirmButtons()] });
+    await interaction.editReply({ content: "Informe o motivo e o desfecho no próximo passo. Ao enviar, o bot salvará o histórico privado e fechará o canal.", components: [ticketCloseConfirmButtons()] });
     return;
   }
 
   if (interaction.customId === "ticket_close_cancel") {
     await interaction.editReply({ content: "Fechamento cancelado.", components: [] });
-    return;
-  }
-
-  if (interaction.customId === "ticket_close_confirm") {
-    const channel = await fetchInteractionTextChannel(interaction);
-    if (!channel || channel.type !== ChannelType.GuildText) {
-      await interaction.editReply("Este botão só funciona dentro de um ticket.");
-      return;
-    }
-    try {
-      await interaction.editReply("Fechando o ticket e gerando o transcript...");
-      await closeTicket(channel, interaction.user.id);
-      await interaction.editReply("Ticket encerrado e histórico salvo com sucesso.").catch(() => undefined);
-    } catch (error) {
-      await interaction.editReply(error instanceof Error ? error.message : "Não foi possível fechar o ticket.");
-    }
     return;
   }
 
@@ -1861,6 +1865,7 @@ function deploymentDestinations(): LogDestination[] {
         }),
       ];
 }
+let stopVoicePresence: (() => void) | undefined;
 client.once(Events.ClientReady, async (readyClient) => {
   try {
     await shield.initialize();
@@ -1886,6 +1891,7 @@ client.once(Events.ClientReady, async (readyClient) => {
 
     const deploymentGuild = readyClient.guilds.cache.get(guildIds[0]);
     if (deploymentGuild) {
+      if (!shuttingDown) stopVoicePresence = startVoicePresence(deploymentGuild, process.env.VOICE_CHANNEL_ID);
       const destinations = deploymentDestinations();
       const citizenIds = shield.citizenRoleIds(deploymentGuild.id);
       try {
@@ -2167,6 +2173,7 @@ async function shutdown(signal: string): Promise<void> {
 
   console.log(`Encerramento gracioso iniciado por ${signal}.`);
 
+  stopVoicePresence?.();
   stopRuntimeMonitor();
   httpServer.close();
   httpServer.closeIdleConnections();
